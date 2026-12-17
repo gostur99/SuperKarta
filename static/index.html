@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>СуперКарта — прототип</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="/static/style.css?v=4">
+</head>
+<body>
+  <div id="map"></div>
+
+  <aside id="panel">
+    <h1>СуперКарта</h1>
+    <p class="sub">Прототип: загрузка карты и типов поверхностей</p>
+
+    <div class="row">
+      <label>Радиус, км
+        <select id="radius">
+          <option value="5">5</option>
+          <option value="10">10</option>
+          <option value="15" selected>15</option>
+          <option value="25">25</option>
+          <option value="40">40</option>
+          <option value="60">60</option>
+        </select>
+      </label>
+      <label>Сетка
+        <select id="gridsize">
+          <option value="256">256</option>
+          <option value="512" selected>512</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="coords" id="coords">Кликните по карте, чтобы выбрать точку</div>
+    <label class="opacity">Прозрачность слоя классов <span id="opacityVal">100%</span>
+      <input type="range" id="opacity" min="30" max="100" value="100">
+    </label>
+    <button id="run" disabled>Анализировать</button>
+    <div id="status" class="status">Готово к работе</div>
+
+    <div id="warnings"></div>
+
+    <div class="legend" id="legend"></div>
+
+    <details id="sources">
+      <summary>Источники и статусы</summary>
+      <div id="layers" class="layers"></div>
+      <p class="small" id="attribution"></p>
+    </details>
+  </aside>
+
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script src="/static/app.js?v=5"></script>
+</body>
+</html>

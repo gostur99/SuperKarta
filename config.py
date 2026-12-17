@@ -1,0 +1,106 @@
+"""Настройки источников геоданных и классов поверхностей.
+
+Множители скорости в этой версии не используются: расчёт стоимости движения —
+отдельный этап. Источник будущих коэффициентов (de Gruchy et al. 2017) описан
+в README.
+"""
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+CACHE_DIR = BASE_DIR / "cache"
+
+for _sub in ("landcover", "dem", "osm", "overlays", "grids"):
+    (CACHE_DIR / _sub).mkdir(parents=True, exist_ok=True)
+
+# --- ESA WorldCover 10 м через WMS Terrascope ---
+WORLDCOVER_WMS = "https://titiler.terrascope.be/wms"
+WORLDCOVER_LAYER = "esa-worldcover-map-10m-2021-v2_map"
+WORLDCOVER_TIME = "2021-01-01"
+WORLDCOVER_TILE_DEG = 0.25          # размер тайла кэша в градусах
+WORLDCOVER_TILE_PX = 1024           # ~27 м/пиксель (для расчёта долей классов)
+WORLDCOVER_UNKNOWN_LIMIT = 0.02     # доля непалитровых пикселей -> источник недоступен
+
+# --- Оверлей для карты: отдельный запрос WMS почти в нативном разрешении ---
+OVERLAY_TARGET_M = 15.0             # желаемый размер пикселя оверлея, м
+OVERLAY_MIN_PX = 512
+OVERLAY_MAX_PX = 2048               # выше нельзя: 4096² RGBA съедает сотни МБ на кадр
+
+# --- Рельеф: Terrarium (AWS Open Data, Mapzen) ---
+TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+DEM_ZOOM = 10                       # ~73 м/пиксель на 61.5° с. ш.
+
+# --- OpenStreetMap через Overpass API ---
+OVERPASS_MIRRORS = [
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+]
+OSM_TILE_DEG = 0.25
+OSM_TILE_LIMIT = 1500
+OSM_MAX_FEATURES = 3000
+OSM_CACHE_VERSION = 2
+
+# --- Сеть и ограничения времени ---
+TILE_CONCURRENCY = 3      # одновременно качаемых тайлов (WMS, Terrarium)
+OSM_CONCURRENCY = 3       # одновременно запросов к Overpass
+REQUEST_TIMEOUT = 15.0    # таймаут одной попытки скачать тайл, с
+OVERLAY_TIMEOUT = 30.0    # таймаут запроса оверлея WMS (PNG до 2048 px), с
+OSM_MIRROR_TIMEOUT = 10.0 # таймаут одного зеркала Overpass, с
+LAYER_TIMEOUT = 40.0      # общий дедлайн на слой покрытия/рельефа, с
+OSM_TIMEOUT = 35.0        # общий дедлайн на запрос OSM, с
+USER_AGENT = "SuperKarta/0.1 (student prototype; contact: local)"
+
+# --- Кэш на диске ---
+CACHE_VERSION = 3         # менять при изменении палитры/формата: старый кэш не используется
+CACHE_KEEP_RESULTS = 100  # сколько последних расчётов (сетки + оверлеи) хранить
+CACHE_MAX_MB = 300        # общий предел размера папки cache/
+
+# --- Классы WorldCover: id -> (RGB в данных, название) ---
+CLASSES = {
+    10: ((0, 100, 0), "лес"),
+    20: ((255, 187, 34), "кустарник"),
+    30: ((255, 255, 76), "луг/трава"),
+    40: ((240, 150, 255), "пашня/поле"),
+    50: ((250, 0, 0), "застройка"),
+    60: ((180, 180, 180), "открытый грунт"),
+    70: ((240, 240, 240), "снег/лёд"),
+    80: ((0, 100, 200), "вода"),
+    90: ((0, 150, 160), "болото"),
+    95: ((0, 207, 117), "мангры"),
+    100: ((250, 230, 160), "мхи/лишайники"),
+}
+UNKNOWN_CLASS = 255
+NODATA_CLASS = 254
+
+# --- Палитра для отображения на карте (контрастная, чтобы зелёные не сливались) ---
+DISPLAY_RGB = {
+    10: (27, 94, 32),      # лес — тёмно-зелёный
+    20: (124, 179, 66),    # кустарник — оливково-зелёный
+    30: (220, 231, 117),   # луг/трава — светло-салатовый
+    40: (244, 143, 177),   # пашня/поле — розовый
+    50: (229, 57, 53),     # застройка — красный
+    60: (158, 158, 158),   # открытый грунт — серый
+    70: (255, 255, 255),   # снег/лёд — белый
+    80: (30, 136, 229),    # вода — синий
+    90: (0, 172, 193),     # болото — бирюзовый
+    95: (38, 166, 154),    # мангры — зелёно-бирюзовый
+    100: (212, 160, 23),   # мхи/лишайники — охристый
+}
+
+# --- Локальная равнопромежуточная проекция (метры от центра) ---
+M_PER_DEG_LAT = 111400.0
+M_PER_DEG_LON_EQ = 111320.0
+
+# --- Сетка расчёта ---
+DEFAULT_GRID = 512
+MIN_RADIUS_KM = 1.0
+MAX_RADIUS_KM = 60.0
+DEFAULT_RADIUS_KM = 15.0
+
+ATTRIBUTION = (
+    "Покрытие: © ESA WorldCover 2021 (CC-BY 4.0) / WMS Terrascope · "
+    "Рельеф: Mapzen Terrain Tiles (ArcticDEM, SRTM/GMTED2010 USGS, ETOPO1 NOAA) · "
+    "Объекты: © OpenStreetMap contributors (ODbL) · "
+    "Подложка: © OpenStreetMap, © OpenTopoMap (CC-BY-SA)"
+)
