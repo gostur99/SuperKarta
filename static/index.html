@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>СуперКарта — прототип</title>
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body>
   <div id="map"></div>
@@ -42,6 +42,49 @@
 
     <div id="warnings"></div>
 
+    <section id="reachBox">
+      <h2>Дальность ухода</h2>
+      <div class="row">
+        <label>Время T, ч
+          <input id="tHours" type="number" min="0.5" max="72" step="0.5" value="24">
+        </label>
+        <label>Режим суток
+          <select id="reachMode">
+            <option value="day_only" selected>только днём</option>
+            <option value="round_the_clock">круглосуточно</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>Дата и время старта
+          <input id="startDatetime" type="datetime-local">
+        </label>
+        <label>Пояс UTC, ч
+          <input id="tzOffset" type="number" min="-14" max="14" step="0.5" value="3">
+        </label>
+      </div>
+      <div class="row">
+        <label>Темп (оценка оператора)
+          <input id="tempo" type="number" min="0.25" max="3" step="0.05" value="1">
+        </label>
+        <label>Ходовые часы
+          <select id="schedule">
+            <option value="default" selected>по расписанию</option>
+            <option value="none">без усталости</option>
+          </select>
+        </label>
+      </div>
+      <p class="small">Пустая дата — освещённость и ночь не учитываются. Автоматических возрастных коэффициентов нет.</p>
+      <button id="runReach" class="secondary" disabled>Рассчитать дальность</button>
+      <div id="reachStatus" class="status"></div>
+      <div id="reachWarnings"></div>
+      <div id="reachSummary"></div>
+      <details id="reachAssumptions">
+        <summary>Допущения и параметры расчёта</summary>
+        <div id="reachAssumptionList"></div>
+      </details>
+    </section>
+
     <div class="legend" id="legend"></div>
 
     <details id="sources">
@@ -52,6 +95,6 @@
   </aside>
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>

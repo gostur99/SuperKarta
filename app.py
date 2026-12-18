@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import math
@@ -12,6 +13,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -22,6 +24,8 @@ from pydantic import BaseModel, Field
 
 import config
 import grid
+import movement
+import reach
 import sources
 
 KEY_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -144,7 +148,8 @@ async def _timed(coro, timeout: float):
         return None, time.perf_counter() - t, f"{type(exc).__name__}: {exc}"
 
 
-async def _load_osm(bbox):
+async def _osm_raw_elements(bbox):
+    """Сырые элементы Overpass по тайлам bbox (с кэшем на диске)."""
     lat_min, lon_min, lat_max, lon_max = bbox
     deg = config.OSM_TILE_DEG
     i0, i1 = math.floor(lat_min / deg), math.floor(lat_max / deg)
@@ -177,8 +182,13 @@ async def _load_osm(bbox):
         raise RuntimeError(f"все тайлы Overpass недоступны: {first_err or 'таймаут'}")
 
     elements = [el for data in datas for el in data.get("elements", [])]
+    return elements, len(keys), failed
+
+
+async def _load_osm(bbox):
+    elements, tiles, failed = await _osm_raw_elements(bbox)
     geojson, counts = sources.osm_to_geojson(elements, config.OSM_MAX_FEATURES, bbox=bbox)
-    return geojson, counts, len(keys), failed
+    return geojson, counts, tiles, failed
 
 
 def _round(v: float | None, digits: int = 4) -> float | None:
@@ -398,6 +408,326 @@ async def osm_layer(req: AnalyzeRequest) -> dict:
         "geojson": geojson,
         "warnings": warnings,
         "source": "OpenStreetMap via Overpass API",
+    }
+
+
+class ReachRequest(BaseModel):
+    lat: float = Field(ge=-85, le=85)
+    lon: float = Field(ge=-180, le=180)
+    t_hours: float = Field(default=config.DEFAULT_HOURS, ge=config.MIN_HOURS, le=config.MAX_HOURS)
+    radius_km: float = Field(default=config.DEFAULT_RADIUS_KM, ge=config.MIN_RADIUS_KM, le=config.MAX_RADIUS_KM)
+    n: int = Field(default=config.DEFAULT_GRID, ge=64, le=config.MAX_REACH_GRID)
+    mode: Literal["day_only", "round_the_clock"] = "day_only"
+    start_datetime: str | None = None
+    tz_offset_h: float = Field(default=config.DEFAULT_TZ_OFFSET_H, ge=-14, le=14)
+    tempo: float = Field(default=1.0, ge=0.25, le=3.0)
+    schedule: Literal["default", "none"] = "default"
+    daily_budget_h: list[float] | None = None
+    calibration_min_kmh: float = Field(default=movement.CALIBRATION_MIN_KMH, gt=0.05, le=20.0)
+    auto_expand: bool = True
+    profile_step_h: float = Field(default=0.5, gt=0.0, le=12.0)
+    steep_slope_threshold: float = Field(default=0.5, gt=0.0, le=5.0)
+
+
+async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
+    """Слои для расчёта дальности: из кэша grids/ или загрузка WorldCover + DEM."""
+    radius_m = radius_km * 1000.0
+    step = 2.0 * radius_m / n
+    bbox = grid.bbox_from_center(lat, lon, radius_km)
+    key = hashlib.md5(f"v{config.CACHE_VERSION}_{lat:.5f}_{lon:.5f}_{radius_km}_{n}".encode()).hexdigest()[:16]
+    path = config.CACHE_DIR / "grids" / f"{key}.npz"
+
+    if path.exists():
+        try:
+            with np.load(path, allow_pickle=False) as d:
+                keys = set(d.files)
+                if "covered" in keys and "classes" in keys:
+                    out = {
+                        "key": key, "step_m": step, "bbox": bbox,
+                        "covered": np.array(d["covered"], dtype=bool),
+                        "fractions": np.array(d["fractions"]) if "fractions" in keys else None,
+                        "class_ids": np.array(d["class_ids"]) if "class_ids" in keys else None,
+                        "elevation": np.array(d["elevation"], dtype=np.float32) if "elevation" in keys else None,
+                        "seconds": 0.0,
+                        "layers": {
+                            "landcover": {"status": "ok" if "fractions" in keys else "unavailable",
+                                          "error": None if "fractions" in keys else "нет данных в кэше",
+                                          "source": "кэш сетки", "seconds": 0.0},
+                            "dem": {"status": "ok" if "elevation" in keys else "unavailable",
+                                    "error": None if "elevation" in keys else "нет данных в кэше",
+                                    "source": "кэш сетки", "seconds": 0.0},
+                        },
+                    }
+                    return out
+        except Exception:
+            pass  # битый кэш — пересчитаем
+
+    t0 = time.perf_counter()
+    (lc_res, lc_s, lc_err), (dem_res, dem_s, dem_err) = await asyncio.gather(
+        _timed(grid.load_landcover(bbox), config.LAYER_TIMEOUT),
+        _timed(grid.load_terrain(bbox), config.LAYER_TIMEOUT),
+    )
+    warnings: list[str] = []
+    layers: dict = {}
+    frac = None
+    ids = None
+    covered = np.zeros((n, n), dtype=bool)
+    display = np.full((n, n), config.UNKNOWN_CLASS, dtype=np.uint8)
+    unknown_share = None
+
+    lc_failed = lc_err is not None
+    if not lc_failed:
+        classes, lat_rows, lon_cols = lc_res
+        agg = await asyncio.to_thread(
+            grid.aggregate_classes, classes, lat_rows, lon_cols, lat, lon, radius_m, step, n
+        )
+        del classes, lat_rows, lon_cols, lc_res
+        unknown_share = agg["unknown_share"]
+        if unknown_share > config.WORLDCOVER_UNKNOWN_LIMIT:
+            lc_failed = True
+            lc_err = f"доля неизвестных пикселей {unknown_share:.1%} > порога {config.WORLDCOVER_UNKNOWN_LIMIT:.0%}"
+        else:
+            frac, covered, ids = agg["frac"], agg["covered"], agg["ids"]
+            display = np.array(ids, dtype=np.uint8)[np.argmax(frac, axis=0)]
+            display[~covered] = config.UNKNOWN_CLASS
+    if lc_failed:
+        layers["landcover"] = {"status": "unavailable", "error": lc_err, "seconds": round(lc_s, 2)}
+    else:
+        layers["landcover"] = {
+            "status": "ok", "seconds": round(lc_s, 2), "unknown_share": round(unknown_share, 4),
+            "source": "ESA WorldCover 10m 2021 (WMS Terrascope)",
+        }
+
+    elevation = None
+    if dem_err is not None:
+        layers["dem"] = {"status": "unavailable", "error": dem_err, "seconds": round(dem_s, 2)}
+    else:
+        elev, lat_rows_t, lon_cols_t, zoom = dem_res
+        elevation = await asyncio.to_thread(
+            grid.aggregate_scalar, elev, lat_rows_t, lon_cols_t, lat, lon, radius_m, step, n
+        )
+        del elev, lat_rows_t, lon_cols_t, dem_res
+        elevation = np.asarray(elevation, dtype=np.float32)
+        layers["dem"] = {"status": "ok", "seconds": round(dem_s, 2), "zoom": zoom, "source": "Terrarium (Mapzen / AWS)"}
+
+    arrays = dict(
+        classes=display, covered=covered,
+        extent=np.array([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], dtype=np.float64),
+        step_m=np.float64(step), center=np.array([lat, lon], dtype=np.float64),
+    )
+    if frac is not None:
+        arrays["fractions"] = frac.astype(np.float16)
+        arrays["class_ids"] = np.array(ids, dtype=np.uint16)
+    if elevation is not None:
+        arrays["elevation"] = elevation.astype(np.float32)
+    try:
+        await asyncio.to_thread(grid.save_npz, path, **arrays)
+    except Exception:
+        pass  # кэш не критичен для расчёта
+    return {
+        "key": key, "step_m": step, "bbox": bbox, "covered": covered,
+        "fractions": frac, "class_ids": ids, "elevation": elevation,
+        "seconds": round(time.perf_counter() - t0, 2), "layers": layers,
+    }
+
+
+def _reach_png_data_url(res: dict, horizon_h: float) -> str:
+    rgba = reach.overlay_rgba(res, horizon_h)
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+@app.post("/api/reach")
+async def reach_api(req: ReachRequest) -> dict:
+    """Расчёт дальности ухода от одной точки на календарном горизонте T."""
+    started = time.perf_counter()
+    try:
+        start_dt = reach.parse_start_datetime(req.start_datetime, req.tz_offset_h)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if req.daily_budget_h is not None and req.schedule != "none":
+        if not req.daily_budget_h or any((b < 0 or b > 24) for b in req.daily_budget_h):
+            raise HTTPException(status_code=422, detail="daily_budget_h: нужны часы в диапазоне 0…24")
+
+    budgets = None if req.schedule == "none" else (
+        tuple(float(x) for x in req.daily_budget_h) if req.daily_budget_h else movement.SCHEDULE_BUDGETS_H
+    )
+    radius = float(req.radius_km)
+    n = int(req.n)
+    critical: list[str] = []
+    runs: list[dict] = []
+    final: dict | None = None
+    final_res = None
+    final_osm = None
+    final_expert = None
+    final_osm_info = {"elements": 0, "tiles": 0, "failed": 0}
+    expanded_from = None
+
+    async with _calc_lock:
+        for _attempt in range(12):
+            g = await _reach_grid(req.lat, req.lon, radius, n)
+            radius_m = radius * 1000.0
+            bbox = g["bbox"]
+            local_crit: list[str] = []
+
+            if g["fractions"] is not None and g["class_ids"] is not None:
+                c_day, _known, expert_day = await asyncio.to_thread(
+                    movement.cover_costs, g["fractions"], g["class_ids"], False
+                )
+                c_night = None
+                if req.mode == "round_the_clock":
+                    c_night, _kn2, _ex2 = await asyncio.to_thread(
+                        movement.cover_costs, g["fractions"], g["class_ids"], True
+                    )
+            else:
+                c_day = np.full((n, n), movement.UNKNOWN_COVER_C_DAY, dtype=np.float32)
+                c_night = np.full((n, n), movement.UNKNOWN_COVER_C_NIGHT, dtype=np.float32) if req.mode == "round_the_clock" else None
+                expert_day = np.ones((n, n), dtype=np.float32)
+                local_crit.append("Покров WorldCover недоступен: скорость принята по неизвестному покрову (экспертное допущение).")
+
+            elevation = g["elevation"]
+            if elevation is None:
+                elevation = np.zeros((n, n), dtype=np.float32)
+                local_crit.append("Рельеф (DEM) недоступен: уклон не учтён, расчёт неполный.")
+            else:
+                missing = int((~np.isfinite(elevation)).sum())
+                if missing:
+                    local_crit.append(f"Рельеф: {missing} клеток без высот — уклон для них не учтён.")
+
+            try:
+                elements, tiles, failed = await _osm_raw_elements(bbox)
+            except Exception as exc:
+                elements, tiles, failed = [], 0, 0
+                local_crit.append(f"OSM недоступен ({exc}): дороги, водотоки, мосты и броды не учтены.")
+            if failed:
+                local_crit.append(f"OSM: {failed} из {tiles} тайлов не загрузились — объекты неполные.")
+            osm = await asyncio.to_thread(
+                reach.rasterize_osm, elements, req.lat, req.lon, radius_m, g["step_m"], n
+            )
+
+            res = await asyncio.to_thread(
+                reach.compute_reach,
+                elevation, c_day, c_night,
+                osm["road_dir"], osm["river"], osm["ford"], osm["bridge"],
+                lat0=req.lat, lon0=req.lon, radius_km=radius, horizon_h=req.t_hours,
+                mode=req.mode, tempo=req.tempo, budgets=budgets,
+                start_datetime=start_dt, steep_slope=req.steep_slope_threshold,
+                calibration_min_kmh=req.calibration_min_kmh,
+                profile_step_h=req.profile_step_h,
+            )
+            touched = reach.edge_reached(res["reach_at_T"])
+            runs.append({
+                "radius_km": radius, "edge_reached": touched,
+                "R_max_km": res["metrics"]["R_max_km"],
+                "seconds": round(time.perf_counter() - started, 2),
+            })
+            final, final_res = g, res
+            final_osm = osm
+            final_expert = expert_day
+            final_osm_info = {"elements": len(elements), "tiles": tiles, "failed": failed}
+            if touched and req.auto_expand and radius < config.MAX_RADIUS_KM - 1e-6:
+                if expanded_from is None:
+                    expanded_from = radius
+                critical = local_crit
+                radius = min(radius * 2.0, config.MAX_RADIUS_KM)
+                continue
+            critical = local_crit
+            break
+
+    assert final is not None and final_res is not None
+    bbox = final["bbox"]
+    elements = final_osm_info["elements"]
+    tiles = final_osm_info["tiles"]
+    failed = final_osm_info["failed"]
+    osm = final_osm
+    expert_day = final_expert
+    metrics = dict(final_res["metrics"])
+    flags = dict(final_res["flags"])
+    flags["below_calibration_share"] = (
+        round(flags["below_calibration_cells"] / max(metrics["reachable_cells"], 1), 4)
+    )
+    reach_mask = final_res["reach_at_T"]
+    flags["expert_cover_share_reached"] = round(float(expert_day[reach_mask].mean()), 3) if reach_mask.any() else None
+    flags["steep_slope_threshold"] = req.steep_slope_threshold
+    if final_res["reach_at_T"].sum() == 1:
+        critical.append("Достижима только стартовая клетка: движение невозможно при заданных параметрах.")
+
+    assumptions: list[str] = []
+    if expanded_from is not None:
+        assumptions.append(
+            f"Область автоматически расширена с {expanded_from:g} до {radius:g} км: край квадрата достижим при T={req.t_hours:g} ч."
+        )
+    if start_dt is None:
+        assumptions.append("Дата/время старта не заданы — освещённость и ночь не учитываются (условный сценарий).")
+    elif req.mode == "day_only":
+        assumptions.append("Режим «только днём»: ночью движения нет, ожидание рассвета в текущей клетке (допущение).")
+    if req.mode == "round_the_clock":
+        assumptions.append("Режим «круглосуточно»: ночные коэффициенты C — экспертные допущения, отдельный ночной множитель не применяется.")
+    if budgets is None:
+        assumptions.append("Расписание усталости отключено (schedule=none) — сценарий чувствительности, не основной режим.")
+    else:
+        assumptions.append(
+            "Ходовые часы по суткам с момента пропажи: " + ", ".join(f"{b:g}" for b in budgets)
+            + " ч; последнее значение повторяется (экспертное допущение, не данные ПСР)."
+        )
+    assumptions.extend([
+        f"Темп k={req.tempo:g} — ручная оценка оператора (автоматических возрастных коэффициентов нет).",
+        "Скорость: Тоблер (1993) по уклону; покров: de Gruchy et al. (2017) приближённо перенесён на WorldCover; "
+        "классы без измерений (лес/тайга, снег, вода, пашня, мхи) — экспертные допущения.",
+        "Вода не барьер: переход очень дорогой; дорога/тропа даёт pavement только на ребре вдоль линии OSM; "
+        "мост — настил, брод дешевле воды (допущения).",
+        "Погода и сезон не учтены (снег/лёд — только классом покрова WorldCover).",
+        "Коэффициенты не откалиброваны на случаях Коми/России; публичной пообъектной базы нет.",
+        f"Скорость ниже {req.calibration_min_kmh:g} км/ч только помечается флагом; глобального минимума скорости нет.",
+        "Область — модельная достижимость, не вероятность; форма на 8-связной сетке слегка восьмиугольная.",
+    ])
+
+    if reach.edge_reached(final_res["reach_at_T"]):
+        critical.append(
+            f"Край области (R={radius:g} км) достигнут при T={req.t_hours:g} ч — за границей квадрата тоже могли двигаться; "
+            "увеличьте радиус (лимит 60 км) или уменьшите T."
+        )
+
+    extent = [[bbox[0], bbox[1]], [bbox[2], bbox[3]]]
+    overlay_url = _reach_png_data_url(final_res, req.t_hours)
+    return {
+        "status": "ok",
+        "seconds": round(time.perf_counter() - started, 2),
+        "params": {
+            "lat": req.lat, "lon": req.lon, "t_hours": req.t_hours,
+            "radius_km": radius, "requested_radius_km": req.radius_km, "grid": n,
+            "step_m": round(2.0 * radius * 1000.0 / n, 2),
+            "mode": req.mode, "tempo": req.tempo, "schedule": req.schedule,
+            "budgets_h": None if budgets is None else list(budgets),
+            "start_datetime": None if start_dt is None else start_dt.isoformat(),
+            "calibration_min_kmh": req.calibration_min_kmh,
+            "steep_slope_threshold": req.steep_slope_threshold,
+            "profile_step_h": req.profile_step_h,
+        },
+        "runs": runs,
+        "expanded": expanded_from is not None,
+        "metrics": metrics,
+        "flags": flags,
+        "warnings": {"critical": critical, "assumptions": assumptions},
+        "layers": final["layers"],
+        "osm": {
+            "elements": elements, "tiles": tiles, "failed_tiles": failed,
+            "road_cells": osm["road_cells"], "river_cells": osm["river_cells"],
+            "ford_cells": osm["ford_cells"], "bridge_cells": osm["bridge_cells"],
+        },
+        "grid": {
+            "key": final["key"], "extent": extent,
+            "allowed_intervals_h": final_res["allowed_intervals_h"],
+            "daylight_intervals_h": final_res["daylight_intervals_h"],
+        },
+        "overlay": {"data_url": overlay_url, "extent": extent},
+        "model": {
+            "cover_table": movement.table_summary(),
+            "info": movement.MODEL_INFO,
+            "schedule_default_h": list(movement.SCHEDULE_BUDGETS_H),
+        },
+        "attribution": config.ATTRIBUTION,
     }
 
 

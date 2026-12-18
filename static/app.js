@@ -2,6 +2,7 @@
 
 const ANALYZE_TIMEOUT_MS = 60000;
 const OSM_TIMEOUT_MS = 60000;
+const REACH_TIMEOUT_MS = 240000;
 
 const map = L.map("map", { center: [61.67, 50.82], zoom: 9, zoomControl: true });
 
@@ -28,6 +29,9 @@ const state = {
   warnings: [],
   busy: false,
   abort: null,   // AbortController текущего клика (анализ + OSM)
+  reachLayers: [],
+  reachBusy: false,
+  reachSeq: 0,
 };
 
 const el = (id) => document.getElementById(id);
@@ -45,6 +49,7 @@ function setPoint(lat, lon) {
   state.lon = lon;
   coordsEl.textContent = `Точка: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
   runBtn.disabled = state.busy;
+  el("runReach").disabled = state.reachBusy;
 
   if (state.marker) state.marker.setLatLng([lat, lon]);
   else state.marker = L.marker([lat, lon]).addTo(map);
@@ -185,6 +190,122 @@ async function loadOsm(body, ctrl) {
   }
 }
 
+function clearReach() {
+  for (const layer of state.reachLayers) map.removeLayer(layer);
+  state.reachLayers = [];
+  el("reachSummary").innerHTML = "";
+  el("reachWarnings").innerHTML = "";
+  el("reachAssumptionList").innerHTML = "";
+  el("reachStatus").textContent = "";
+  el("reachStatus").className = "status";
+}
+
+function renderReachChart(points) {
+  if (!points || points.length < 2) return "";
+  const w = 286, h = 96, pl = 30, pr = 8, pt = 8, pb = 20;
+  const tMax = points[points.length - 1].t_h || 1;
+  const rMax = Math.max(...points.map((p) => p.r_max_km), 0.1);
+  const x = (t) => pl + (w - pl - pr) * (t / tMax);
+  const y = (r) => pt + (h - pt - pb) * (1 - r / rMax);
+  const poly = points.map((p) => `${x(p.t_h).toFixed(1)},${y(p.r_max_km).toFixed(1)}`).join(" ");
+  const mid = points[Math.floor(points.length / 2)];
+  return `<svg class="reach-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="R(T')">
+    <line x1="${pl}" y1="${h - pb}" x2="${w - pr}" y2="${h - pb}" stroke="#cbd5e1"/>
+    <line x1="${pl}" y1="${pt}" x2="${pl}" y2="${h - pb}" stroke="#cbd5e1"/>
+    <polyline points="${poly}" fill="none" stroke="#0f766e" stroke-width="2"/>
+    <text x="${pl}" y="${h - 5}" font-size="9" fill="#64748b">${Math.round(mid.t_h)} ч</text>
+    <text x="${w - pr}" y="${h - 5}" font-size="9" fill="#64748b" text-anchor="end">${tMax.toFixed(1)} ч</text>
+    <text x="2" y="${pt + 8}" font-size="9" fill="#64748b">${rMax.toFixed(1)} км</text>
+    <text x="${w - pr}" y="${pt + 8}" font-size="9" fill="#64748b" text-anchor="end">R(T′)</text>
+  </svg>`;
+}
+
+function renderReach(data) {
+  clearReach();
+  const m = data.metrics;
+  const f = data.flags || {};
+  const ext = data.overlay.extent;
+  const img = L.imageOverlay(data.overlay.data_url, ext, { opacity: 0.85, interactive: false }).addTo(map);
+  const circle = L.circle([data.params.lat, data.params.lon], {
+    radius: m.R_max_km * 1000, color: "#b91c1c", weight: 2, dashArray: "6 6", fill: false,
+  }).addTo(map);
+  const far = L.circleMarker([m.far_point.lat, m.far_point.lon], {
+    radius: 5, color: "#7c3aed", fillColor: "#7c3aed", fillOpacity: 1,
+  }).addTo(map).bindTooltip(`Макс. дальность ${m.R_max_km} км, прибытие ${m.far_point.arrival_h} ч`);
+  const path = L.polyline(m.path, { color: "#7c3aed", weight: 3, opacity: 0.9 }).addTo(map);
+  state.reachLayers = [img, circle, far, path];
+
+  const dirs = m.R_by_direction["8"].map((d) => `<tr><td>${d.dir}</td><td>${d.r_km.toFixed(1)} км</td></tr>`).join("");
+  const flagNote = f.below_calibration_cells > 0
+    ? `<p class="small">Оранжевым: ${f.below_calibration_cells} клеток (${(f.below_calibration_share * 100).toFixed(1)}%) со скоростью ниже ${f.calibration_min_kmh} км/ч — флаг «вне диапазона калибровки», не запрет.</p>`
+    : "";
+  el("reachSummary").innerHTML = `
+    <div class="reach-nums">
+      <div><b>${m.R_max_km.toFixed(2)} км</b><span>R_max — макс. дальность по прямой</span></div>
+      <div><b>${m.L_max_km.toFixed(2)} км</b><span>L_max — длина пути по предшественникам</span></div>
+      <div><b>${m.area_km2.toFixed(1)} км²</b><span>площадь достижимой области</span></div>
+      <div><b>${m.R_eff_km.toFixed(2)} км</b><span>R_eff = √(S/π), справочно</span></div>
+    </div>
+    <div class="reach-path">Макс. точка: ${m.far_point.lat.toFixed(5)}, ${m.far_point.lon.toFixed(5)} · прибытие ${m.far_point.arrival_h} ч · клеток ${m.reachable_cells}</div>
+    <table class="reach-table"><tr><th>Направление</th><th>R(θ)</th></tr>${dirs}</table>
+    ${renderReachChart(m.R_by_time)}
+    ${flagNote}
+    <p class="small">Цвет области: зелёный — прибытие раньше, синий — у предела T. Пунктир — круг R_max; фиолетовый — маршрут до самой удалённой клетки. Это модельная достижимость, не вероятность.</p>`;
+
+  const crit = (data.warnings && data.warnings.critical) || [];
+  el("reachWarnings").innerHTML = crit.map((w) => `<div>⚠ ${w}</div>`).join("");
+  const assum = (data.warnings && data.warnings.assumptions) || [];
+  const info = data.model && data.model.info ? data.model.info : {};
+  el("reachAssumptionList").innerHTML = `
+    <ul>${assum.map((a) => `<li>${a}</li>`).join("")}</ul>
+    <p class="small">Параметры: T=${data.params.t_hours} ч · R=${data.params.radius_km} км · сетка ${data.params.grid} (шаг ${data.params.step_m} м) · режим ${data.params.mode} · темп ${data.params.tempo}.</p>
+    <details><summary>Таблица коэффициентов покрова</summary>
+      <table class="reach-table"><tr><th>Класс</th><th>День</th><th>Ночь</th></tr>
+      ${(data.model ? data.model.cover_table : []).map((r) => `<tr><td>${r.class_id === null ? "неизвестно" : r.class_id}</td><td>${r.c_day}</td><td>${r.c_night}</td></tr>`).join("")}
+      </table>
+      <p class="small">${(info.cover && info.cover.checked) || ""}</p>
+    </details>`;
+  el("reachStatus").className = "status";
+  const runs = data.runs ? data.runs.length : 1;
+  el("reachStatus").textContent = `Дальность за ${data.seconds} с · R=${data.params.radius_km} км${data.expanded ? ` (расширено, попыток ${runs})` : ""} · OSM объектов ${data.osm ? data.osm.elements : "?"}`;
+}
+
+async function runReach() {
+  if (state.lat === null || state.reachBusy) return;
+  state.reachBusy = true;
+  const seq = ++state.reachSeq;
+  el("runReach").disabled = true;
+  const rs = el("reachStatus");
+  rs.textContent = "Расчёт дальности: слои, OSM, Дейкстра…";
+  rs.className = "status";
+  const body = {
+    lat: state.lat,
+    lon: state.lon,
+    t_hours: Number(el("tHours").value),
+    radius_km: Number(el("radius").value),
+    n: Number(el("gridsize").value),
+    mode: el("reachMode").value,
+    start_datetime: el("startDatetime").value || null,
+    tz_offset_h: Number(el("tzOffset").value),
+    tempo: Number(el("tempo").value),
+    schedule: el("schedule").value,
+  };
+  try {
+    const data = await postJson("/api/reach", body, null, REACH_TIMEOUT_MS);
+    if (seq !== state.reachSeq) return;
+    renderReach(data);
+  } catch (err) {
+    if (seq !== state.reachSeq) return;
+    rs.textContent = `Ошибка расчёта дальности: ${describeError(err)}`;
+    rs.className = "status err";
+  } finally {
+    state.reachBusy = false;
+    el("runReach").disabled = state.lat === null || state.busy;
+  }
+}
+
+el("runReach").addEventListener("click", runReach);
+
 async function runAnalysis() {
   if (state.lat === null) return;
   if (state.abort) state.abort.abort();   // отменяем прошлый клик (анализ и OSM)
@@ -192,6 +313,9 @@ async function runAnalysis() {
   state.abort = ctrl;
   state.busy = true;
   runBtn.disabled = true;
+  el("runReach").disabled = true;
+  state.reachSeq += 1;   // устаревший ответ /api/reach не должен рисоваться поверх нового клика
+  clearReach();
   setStatus("Загрузка тайлов WorldCover и Terrarium…");
 
   const body = {
@@ -228,6 +352,7 @@ async function runAnalysis() {
     if (state.abort === ctrl) {
       state.busy = false;
       runBtn.disabled = state.lat === null;
+      el("runReach").disabled = state.reachBusy;
     }
   }
 }

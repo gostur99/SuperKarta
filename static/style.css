@@ -25,7 +25,29 @@ button {
   width: 100%; padding: 8px; border: 0; border-radius: 7px; cursor: pointer;
   background: #1f6feb; color: #fff; font-weight: 600; font-size: 13px;
 }
+button.secondary { background: #0f766e; margin-top: 2px; }
 button:disabled { background: #94a3b8; cursor: default; }
+input[type="number"], input[type="datetime-local"] {
+  width: 100%; box-sizing: border-box; padding: 4px 6px; margin-top: 3px;
+  border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; font-size: 12px;
+}
+
+#reachBox { border-top: 1px solid #e2e8f0; margin-top: 12px; padding-top: 10px; }
+#reachBox h2 { margin: 0 0 8px; font-size: 14px; }
+#reachWarnings:empty { display: none; }
+#reachWarnings { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 7px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
+#reachWarnings div + div { margin-top: 4px; }
+.reach-nums { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+.reach-nums div { background: #f1f5f9; border-radius: 6px; padding: 6px 8px; }
+.reach-nums b { display: block; font-size: 15px; color: #0f172a; }
+.reach-nums span { font-size: 11px; color: #64748b; }
+.reach-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 6px 0; }
+.reach-table td, .reach-table th { border-bottom: 1px solid #e2e8f0; padding: 2px 4px; text-align: left; }
+.reach-table td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.reach-chart { width: 100%; height: auto; display: block; margin: 6px 0; }
+.reach-path { font-family: Consolas, monospace; font-size: 11px; color: #475569; }
+#reachAssumptionList { margin-top: 6px; line-height: 1.45; }
+#reachAssumptionList ul { margin: 4px 0 0; padding-left: 16px; }
 
 .status { margin: 10px 0; font-size: 12px; color: #475569; min-height: 16px; }
 .status.err { color: #b91c1c; }
