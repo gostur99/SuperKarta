@@ -1,4 +1,7 @@
 """Проверки растеризации и сетки (без сети)."""
+import asyncio
+import math
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -43,9 +46,57 @@ def test_cell_index_center():
     assert int(i) == n // 2 and int(j) == n // 2
 
 
+def test_decode_cached_refetches_broken_file(tmp_path):
+    broken = tmp_path / "tile.png"
+    broken.write_bytes(b"broken")
+    fresh = tmp_path / "fresh.png"
+    Image.new("RGB", (1, 1), (128, 0, 0)).save(fresh)
+
+    async def refetch():
+        return fresh
+
+    arr = asyncio.run(grid._decode_cached(broken, grid.decode_terrarium, refetch))
+    assert arr[0, 0] == pytest.approx(0.0)
+    assert not broken.exists()
+
+
 def test_cell_index_outside():
     i, j, valid = grid.cell_index(70.0, 50.82, 61.67, 50.82, 15000.0, 58.6, 512)
     assert bool(valid) is False
+
+
+def test_water_width_masks_and_aggregate():
+    a = np.zeros((20, 20), bool)
+    a[10, :] = True            # ручей 1 px
+    wide, narrow = grid._water_wide_narrow(a)
+    assert not wide.any() and narrow.sum() == 20
+    b = np.zeros((20, 20), bool)
+    b[9:11, :] = True          # ручей 2 px
+    wide, narrow = grid._water_wide_narrow(b)
+    assert not wide.any() and narrow.sum() == 40
+    c = np.zeros((20, 20), bool)
+    c[7:13, :] = True          # русло 6 px
+    wide, narrow = grid._water_wide_narrow(c)
+    assert narrow.sum() == 0 and wide.sum() == 120
+
+    lat0, lon0, radius_m, n = 61.67, 50.82, 2500.0, 32
+    step = 2 * radius_m / n
+    lat_rows = np.linspace(lat0 - 0.03, lat0 + 0.03, 220)   # ~30 м/px
+    lon_cols = np.linspace(lon0 - 0.06, lon0 + 0.06, 210)   # ~30 м/px
+    classes = np.full((220, 210), 10, dtype=np.uint8)
+    classes[:, 55:57] = 80      # ручей ~60 м
+    classes[:, 150:159] = 80    # русло ~270 м
+    ww, wn = grid.aggregate_water(classes, lat_rows, lon_cols, lat0, lon0, radius_m, step, n)
+    k = config.M_PER_DEG_LON_EQ * math.cos(math.radians(lat0))
+
+    def col(lon):
+        return int(math.floor(((lon - lon0) * k + radius_m) / step))
+
+    j_stream, j_river = col(lon_cols[56]), col(lon_cols[154])
+    assert wn[:, j_stream].max() > 0.2
+    assert ww[:, j_stream].max() == 0
+    assert ww[:, j_river].max() > 0.9
+    assert wn[:, j_river].max() < config.WATER_NARROW_FRAC
 
 
 def test_aggregate_single_class():

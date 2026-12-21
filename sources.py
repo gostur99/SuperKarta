@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
 import uuid
 from pathlib import Path
 
@@ -21,6 +22,10 @@ _client: httpx.AsyncClient | None = None
 _sem_tiles = asyncio.Semaphore(config.TILE_CONCURRENCY)
 _sem_osm = asyncio.Semaphore(config.OSM_CONCURRENCY)
 _inflight: dict[str, asyncio.Task] = {}
+# Зеркало -> момент (time.monotonic), до которого его не трогаем после серии отказов.
+_mirror_down_until: dict[str, float] = {}
+# Зеркало -> число ошибок подряд (баним только после OSM_MIRROR_FAILS).
+_mirror_failures: dict[str, int] = {}
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -179,8 +184,8 @@ async def terrarium_tile(z: int, x: int, y: int) -> Path:
 # --------------------------------------------------------------------------
 # Overpass (линейные объекты OSM)
 # --------------------------------------------------------------------------
-def _osm_cache_path(lat_i: int, lon_i: int) -> Path:
-    return config.CACHE_DIR / "osm" / f"v{config.OSM_CACHE_VERSION}_{lat_i}_{lon_i}.json"
+def _osm_cache_path(i: int, j: int, depth: int = 0) -> Path:
+    return config.CACHE_DIR / "osm" / f"v{config.OSM_CACHE_VERSION}_d{depth}_{i}_{j}.json"
 
 
 def _overpass_query(lat0: float, lon0: float, lat1: float, lon1: float) -> str:
@@ -196,32 +201,129 @@ def _overpass_query(lat0: float, lon0: float, lat1: float, lon1: float) -> str:
     )
 
 
-async def osm_tile(lat_i: int, lon_i: int) -> dict:
-    """JSON Overpass по тайлу 0.25° (кэш на диске)."""
-    path = _osm_cache_path(lat_i, lon_i)
-    if _cached(path):
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            path.unlink(missing_ok=True)  # битый файл — качаем заново
+def _mirror_available(mirror: str) -> bool:
+    return _mirror_down_until.get(mirror, 0.0) <= time.monotonic()
 
-    deg = config.OSM_TILE_DEG
-    query = _overpass_query(lat_i * deg, lon_i * deg, (lat_i + 1) * deg, (lon_i + 1) * deg)
+
+def _mark_mirror_failed(mirror: str) -> None:
+    fails = _mirror_failures.get(mirror, 0) + 1
+    if fails >= config.OSM_MIRROR_FAILS:
+        _mirror_down_until[mirror] = time.monotonic() + config.OSM_MIRROR_COOLDOWN_S
+        fails = 0
+    _mirror_failures[mirror] = fails
+
+
+def _mark_mirror_ok(mirror: str) -> None:
+    _mirror_down_until.pop(mirror, None)
+    _mirror_failures.pop(mirror, None)
+
+
+def _validate_overpass(resp: httpx.Response) -> dict:
+    """JSON-ответ Overpass; HTML/ошибка с кодом 200 не считается успехом."""
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if "html" in ctype:
+        raise RuntimeError("Overpass вернул HTML вместо JSON")
+    try:
+        data = resp.json()
+    except Exception as exc:
+        snippet = resp.content[:120].decode("utf-8", "replace").replace("\n", " ")
+        raise RuntimeError(f"Overpass вернул не JSON: {snippet!r}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
+        raise RuntimeError("в ответе Overpass нет списка elements")
+    if data.get("remark") and not data["elements"]:
+        raise RuntimeError(f"Overpass: {data['remark']}")
+    return data
+
+
+def _read_osm_cache(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        path.unlink(missing_ok=True)
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
+        path.unlink(missing_ok=True)
+        return None
+    # У разбитого тайла элементов может быть больше лимита — доверяем сохранённому флагу.
+    data["_truncated"] = bool(data.get("_truncated"))
+    return data
+
+
+async def _query_mirrors(query: str) -> dict:
+    """Запрос Overpass по очереди зеркал; упавшее зеркало — пауза после серии ошибок."""
+    mirrors = [m for m in config.OVERPASS_MIRRORS if _mirror_available(m)]
+    if not mirrors:
+        raise RuntimeError("все зеркала Overpass временно на паузе после ошибок")
     last: Exception | None = None
-    for mirror in config.OVERPASS_MIRRORS:
+    for mirror in mirrors:
         try:
             resp = await _get(
                 mirror, {"data": query}, retries=0, sem=_sem_osm, timeout=config.OSM_MIRROR_TIMEOUT
             )
-            data = resp.json()
-            if "elements" not in data:
-                raise RuntimeError("ответ Overpass без elements")
+            data = _validate_overpass(resp)
         except Exception as exc:
+            _mark_mirror_failed(mirror)
             last = exc
             continue
-        atomic_write_bytes(path, json.dumps(data).encode("utf-8"))
+        _mark_mirror_ok(mirror)
         return data
     raise RuntimeError(f"Overpass недоступен: {last}")
+
+
+async def osm_tile(lat_i: int, lon_i: int) -> dict:
+    """JSON Overpass по тайлу 0.25° (кэш на диске).
+
+    Если ответ упёрся в лимит OSM_TILE_LIMIT, тайл делится на 4 подтайла
+    (до OSM_TILE_MIN_DEG) — иначе в городах теряется часть объектов.
+    """
+    return await _osm_tile(lat_i, lon_i, 0)
+
+
+async def _osm_tile(i: int, j: int, depth: int) -> dict:
+    path = _osm_cache_path(i, j, depth)
+    if _cached(path):
+        cached = _read_osm_cache(path)
+        if cached is not None:
+            return cached
+
+    deg = config.OSM_TILE_DEG / (2 ** depth)
+    can_split = deg > config.OSM_TILE_MIN_DEG + 1e-12
+    if can_split:
+        # Тайл уже был разбит ранее: подтайлы в кэше — склеиваем без запроса.
+        kids: list[dict] = []
+        for di in (0, 1):
+            for dj in (0, 1):
+                cp = _osm_cache_path(2 * i + di, 2 * j + dj, depth + 1)
+                cd = _read_osm_cache(cp) if _cached(cp) else None
+                if cd is None:
+                    kids = []
+                    break
+                kids.append(cd)
+            if not kids:
+                break
+        if kids:
+            return {
+                "elements": [el for k in kids for el in k["elements"]],
+                "_truncated": any(k.get("_truncated") for k in kids),
+            }
+
+    query = _overpass_query(i * deg, j * deg, (i + 1) * deg, (j + 1) * deg)
+    data = await _query_mirrors(query)
+    truncated = len(data["elements"]) >= config.OSM_TILE_LIMIT
+    if truncated and can_split:
+        parts = await asyncio.gather(*(
+            _osm_tile(2 * i + di, 2 * j + dj, depth + 1) for di in (0, 1) for dj in (0, 1)
+        ))
+        # Склеенный результат тоже кэшируем: следующий вызов не пойдёт в сеть
+        # и не будет заново собирать разбитое дерево по подтайлам.
+        data = {
+            "elements": [el for p in parts for el in p["elements"]],
+            "_truncated": any(p.get("_truncated") for p in parts),
+        }
+    else:
+        data["_truncated"] = truncated
+    atomic_write_bytes(path, json.dumps(data).encode("utf-8"))
+    return data
 
 
 def osm_to_geojson(elements: list[dict], limit: int, bbox=None) -> tuple[dict, dict]:
@@ -241,14 +343,18 @@ def osm_to_geojson(elements: list[dict], limit: int, bbox=None) -> tuple[dict, d
         tags = el.get("tags") or {}
         if el.get("type") == "node":
             kind = "брод"
-            if not inside(el["lat"], el["lon"]):
+            lat, lon = el.get("lat"), el.get("lon")
+            if lat is None or lon is None or not inside(lat, lon):
                 continue
-            geom = [round(el["lon"], 5), round(el["lat"], 5)]
+            geom = [round(lon, 5), round(lat, 5)]
         else:
             geometry = el.get("geometry") or []
             if len(geometry) < 2:
                 continue
-            geom = [[round(p["lon"], 5), round(p["lat"], 5)] for p in geometry if "lon" in p]
+            geom = [
+                [round(p["lon"], 5), round(p["lat"], 5)]
+                for p in geometry if "lon" in p and "lat" in p
+            ]
             if bbox is not None:
                 # обрезаем линию по району расчёта, чтобы не рисовать дороги за его краем
                 geom = [p for p in geom if inside(p[1], p[0])]

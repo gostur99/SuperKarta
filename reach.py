@@ -7,8 +7,8 @@
 
 Модель (см. README и movement.py):
   * локальная равнопромежуточная сетка n×n на квадрате 2R×2R, шаг d=2R/n;
-  * 8 соседей; диагональ запрещена, если хотя бы одна смежная ортогональная
-    клетка непроходима;
+  * 16 соседей: 8 обычных (орто/диагональ) + 8 ходов конём; диагональ и ход
+    конём запрещены, если пересекаемая промежуточная клетка непроходима;
   * направленный уклон s=(z_j-z_i)/l -> скорость Тоблера;
   * скорость v = v_Тоблер / C_покров(день/ночь) * k_темпа;
   * активная стоимость ребра c = l / (1000 v) часов;
@@ -30,7 +30,12 @@ import config
 import movement
 
 INF = float("inf")
-DIRS = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+DIRS_8 = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+KNIGHT_DIRS = [
+    (-1, -2), (-1, 2), (1, -2), (1, 2),
+    (-2, -1), (-2, 1), (2, -1), (2, 1),
+]
+DIRS = DIRS_8 + KNIGHT_DIRS
 DIR_NAMES_8 = ["С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"]
 DIR_NAMES_16 = ["С", "ССВ", "СВ", "ВСВ", "В", "ВЮВ", "ЮВ", "ЮЮВ",
                 "Ю", "ЮЮЗ", "ЮЗ", "ЗЮЗ", "З", "ЗСЗ", "СЗ", "ССЗ"]
@@ -325,10 +330,14 @@ def rasterize_osm(elements: list[dict], lat0: float, lon0: float, radius_m: floa
 # --------------------------------------------------------------------------
 # Ядро: рёбра и календарная Дейкстра
 # --------------------------------------------------------------------------
-def _cell_cover_coeffs(c_day, c_night, river, ford, bridge):
+def _cell_cover_coeffs(c_day, c_night, river, ford, bridge, narrow=None):
     """Клеточные C с учётом воды/рек/бродов/мостов (копии, float32)."""
     c_d = np.array(c_day, dtype=np.float32, copy=True)
     c_n = None if c_night is None else np.array(c_night, dtype=np.float32, copy=True)
+    if narrow is not None:
+        c_d[narrow] = np.maximum(c_d[narrow], movement.NARROW_WATER_C_DAY)
+        if c_n is not None:
+            c_n[narrow] = np.maximum(c_n[narrow], movement.NARROW_WATER_C_NIGHT)
     if river is not None:
         c_d[river] = np.maximum(c_d[river], movement.RIVER_C_DAY)
         if c_n is not None:
@@ -369,7 +378,7 @@ def build_edges(
     steep_slope: float = 0.5,
     passable: np.ndarray | None = None,
 ) -> list[dict]:
-    """Предрасчёт направленных рёбер 8-связного графа."""
+    """Предрасчёт направленных рёбер 16-связного графа (8 соседей + ходы конём)."""
     z = np.asarray(elevation, dtype=np.float32)
     n = z.shape[0]
     nn = n * n
@@ -383,8 +392,12 @@ def build_edges(
 
     edges: list[dict] = []
     for d, (di, dj) in enumerate(DIRS):
-        diagonal = di != 0 and dj != 0
-        l_m = step * (math.sqrt(2.0) if diagonal else 1.0)
+        adi, adj = abs(di), abs(dj)
+        if adi and adj:
+            l_factor = math.sqrt(5.0) if max(adi, adj) == 2 else math.sqrt(2.0)
+        else:
+            l_factor = 1.0
+        l_m = step * l_factor
         r0, r1 = max(0, -di), min(n, n - di)
         c0, c1 = max(0, -dj), min(n, n - dj)
         if r1 <= r0 or c1 <= c0:
@@ -394,11 +407,23 @@ def build_edges(
         u = u_mat.ravel()
         v = v_mat.ravel()
         keep = pass_mask[u] & pass_mask[v]
-        if diagonal:
-            # диагональ запрещена, если хотя бы одна смежная ортогональная клетка непроходима
-            o1 = grid_idx[r0 + di:r1 + di, c0:c1].ravel()
-            o2 = grid_idx[r0:r1, c0 + dj:c1 + dj].ravel()
-            keep &= pass_mask[o1] & pass_mask[o2]
+        if adi and adj:
+            if max(adi, adj) == 2:
+                # ход конём пересекает две промежуточные клетки
+                if adj == 2:
+                    sj = 1 if dj > 0 else -1
+                    o1 = grid_idx[r0:r1, c0 + sj:c1 + sj].ravel()
+                    o2 = grid_idx[r0 + di:r1 + di, c0 + sj:c1 + sj].ravel()
+                else:
+                    si = 1 if di > 0 else -1
+                    o1 = grid_idx[r0 + si:r1 + si, c0:c1].ravel()
+                    o2 = grid_idx[r0 + si:r1 + si, c0 + dj:c1 + dj].ravel()
+                keep &= pass_mask[o1] & pass_mask[o2]
+            else:
+                # диагональ запрещена, если хотя бы одна смежная ортогональная клетка непроходима
+                o1 = grid_idx[r0 + di:r1 + di, c0:c1].ravel()
+                o2 = grid_idx[r0:r1, c0 + dj:c1 + dj].ravel()
+                keep &= pass_mask[o1] & pass_mask[o2]
         u = u[keep]
         v = v[keep]
 
@@ -416,7 +441,7 @@ def build_edges(
 
         c_day_e = 0.5 * (cd[u] + cd[v])
         c_night_e = None if cn is None else 0.5 * (cn[u] + cn[v])
-        if rd is not None:
+        if rd is not None and d < len(DIRS_8):
             ori = DIR_ORIENT[d]
             road_present = (rd[u] != 255) & (rd[v] != 255)
             aligned = road_present & ((rd[u] == ori) | (rd[v] == ori))
@@ -427,7 +452,7 @@ def build_edges(
         dz = zf[v] - zf[u]
         dz = np.where(np.isfinite(dz), dz, 0.0)
         s = dz / l_m
-        speed_t = 6.0 * np.exp(-3.5 * np.abs(s + 0.05))
+        speed_t = movement.tobler_speed_kmh(s)
         speed_t = np.maximum(speed_t, 1e-6)
         denom = 1000.0 * speed_t * float(tempo)
         cost_day_e = (l_m * c_day_e / denom).astype(np.float32)
@@ -496,9 +521,15 @@ def compute_reach(
     steep_slope: float = 0.5,
     calibration_min_kmh: float = movement.CALIBRATION_MIN_KMH,
     passable: np.ndarray | None = None,
+    water_wide: np.ndarray | None = None,
+    water_narrow: np.ndarray | None = None,
     profile_step_h: float = 0.5,
 ) -> dict:
-    """Календарная Дейкстра от центра клетки (n//2, n//2) на горизонте horizon_h."""
+    """Календарная Дейкстра от центра клетки (n//2, n//2) на горизонте horizon_h.
+
+    water_wide — клетки широкой воды (барьер, кроме моста/брода);
+    water_narrow — узкая вода (проходима с высоким C).
+    """
     if mode not in ("day_only", "round_the_clock"):
         raise ValueError(f"неизвестный режим суток: {mode!r}")
     if tempo <= 0:
@@ -519,17 +550,28 @@ def compute_reach(
     d_starts = None if day_intervals is None else [a for a, _ in day_intervals]
     d_ends = None if day_intervals is None else [b for _, b in day_intervals]
 
-    c_d, c_n = _cell_cover_coeffs(c_day_cell, c_night_cell, river, ford, bridge)
+    narrow = None if water_narrow is None else np.asarray(water_narrow, dtype=bool)
+    blocked = np.zeros((n, n), dtype=bool) if water_wide is None else np.array(water_wide, dtype=bool, copy=True)
+    if ford is not None:
+        blocked &= ~ford
+    if bridge is not None:
+        blocked &= ~bridge
+    blocked[n // 2, n // 2] = False  # стартовая клетка всегда проходима
+    pass_mask = ~blocked
+    if passable is not None:
+        pass_mask &= np.asarray(passable, dtype=bool)
+
+    c_d, c_n = _cell_cover_coeffs(c_day_cell, c_night_cell, river, ford, bridge, narrow)
     edges = build_edges(
         z, c_d, c_n, road_dir, radius_m=radius_m, tempo=tempo, mode=mode,
-        calibration_min_kmh=calibration_min_kmh, steep_slope=steep_slope, passable=passable,
+        calibration_min_kmh=calibration_min_kmh, steep_slope=steep_slope, passable=pass_mask,
     )
 
     s_idx = (n // 2) * n + (n // 2)
-    dist = [INF] * nn
-    pred = [-1] * nn
-    pdir = [-1] * nn
-    plen = [0.0] * nn
+    # Компактные массивы: на n=1024 Python-списки float/int заняли бы сотни МБ.
+    dist = array("d", [INF]) * nn
+    pred = array("i", [-1]) * nn
+    plen = array("d", [0.0]) * nn
     flagged = bytearray(nn)
     steep_flag = bytearray(nn)
     dist[s_idx] = 0.0
@@ -537,45 +579,49 @@ def compute_reach(
     heappop, heappush = heapq.heappop, heapq.heappush
     T = float(horizon_h)
     eps = 1e-9
+    T_eps = T + eps
     arrive = _arrive
     is_day_fn = _is_day
-    na = len(a_starts)
+    edge_data = [
+        (e["nbr"], e["day"], e["night"], e["steep"], e["len_m"], e["limit_h"])
+        for e in edges
+    ]
+    has_night = any(e[2] is not None for e in edge_data)
+    del edges
 
     while heap:
         t, u = heappop(heap)
         if t > dist[u] + 1e-12:
             continue
-        if t > T + eps:
+        if t > T_eps:
             break
         base_len = plen[u]
         fu = flagged[u]
         su = steep_flag[u]
-        for d, e in enumerate(edges):
-            v = e["nbr"][u]
+        day_now = True if not has_night else is_day_fn(t, d_starts, d_ends)
+        for nbr, cost_day, cost_night, steep, len_m, limit_h in edge_data:
+            v = nbr[u]
             if v < 0:
                 continue
-            if e["night"] is not None and not is_day_fn(t, d_starts, d_ends):
-                cost = e["night"][u]
-            else:
-                cost = e["day"][u]
+            cost = cost_night[u] if (cost_night is not None and not day_now) else cost_day[u]
             if cost == INF:
                 continue
             arr = arrive(t, cost, a_starts, a_ends)
-            if arr > T + eps or arr >= dist[v] - 1e-12:
+            if arr > T_eps or arr >= dist[v] - 1e-12:
                 continue
             dist[v] = arr
             pred[v] = u
-            pdir[v] = d
-            plen[v] = base_len + e["len_m"]
-            flagged[v] = 1 if (fu or cost > e["limit_h"]) else 0
-            steep_flag[v] = 1 if (su or e["steep"][u]) else 0
+            plen[v] = base_len + len_m
+            flagged[v] = 1 if (fu or cost > limit_h) else 0
+            steep_flag[v] = 1 if (su or steep[u]) else 0
             heappush(heap, (arr, v))
+    del edge_data
 
-    dist_np = np.asarray(dist, dtype=np.float64).reshape(n, n)
+    dist_np = np.frombuffer(dist, dtype=np.float64).reshape(n, n)
     reach = np.isfinite(dist_np) & (dist_np <= T + 1e-7)
-    plen_np = np.asarray(plen, dtype=np.float64).reshape(n, n)
-    flagged_np = np.frombuffer(bytes(flagged), dtype=np.uint8).reshape(n, n).astype(bool)
-    steep_np = np.frombuffer(bytes(steep_flag), dtype=np.uint8).reshape(n, n).astype(bool)
+    plen_np = np.frombuffer(plen, dtype=np.float64).reshape(n, n)
+    flagged_np = np.frombuffer(flagged, dtype=np.uint8).reshape(n, n).astype(bool)
+    steep_np = np.frombuffer(steep_flag, dtype=np.uint8).reshape(n, n).astype(bool)
 
     # Координаты центров клеток относительно центра стартовой клетки:
     # внутриклеточное смещение точки старта не учитывается (ошибка ≤ полушага).

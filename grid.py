@@ -41,6 +41,18 @@ def decode_terrarium(img: Image.Image) -> np.ndarray:
     return arr[..., 0] * 256.0 + arr[..., 1] + arr[..., 2] / 256.0 - 32768.0
 
 
+async def _decode_cached(path: Path, decode, refetch):
+    """Открыть PNG из кэша; битый файл удалить и скачать заново."""
+    try:
+        with Image.open(path) as img:
+            return decode(img)
+    except OSError:
+        path.unlink(missing_ok=True)
+        fresh = await refetch()
+        with Image.open(fresh) as img:
+            return decode(img)
+
+
 # --------------------------------------------------------------------------
 # Склейка тайлов
 # --------------------------------------------------------------------------
@@ -55,14 +67,7 @@ async def load_landcover(bbox: tuple[float, float, float, float]):
 
     mosaic = np.full(((i1 - i0 + 1) * px, (j1 - j0 + 1) * px), config.NODATA_CLASS, np.uint8)
     for (i, j), path in zip(keys, paths):
-        try:
-            with Image.open(path) as img:
-                tile = classify(img)
-        except OSError:
-            path.unlink(missing_ok=True)
-            path = await sources.worldcover_tile(i, j)
-            with Image.open(path) as img:
-                tile = classify(img)
+        tile = await _decode_cached(path, classify, lambda i=i, j=j: sources.worldcover_tile(i, j))
         r, c = (i1 - i) * px, (j - j0) * px
         mosaic[r:r + px, c:c + px] = tile
 
@@ -86,14 +91,7 @@ async def load_terrain(bbox: tuple[float, float, float, float]):
 
     mosaic = np.full(((y1 - y0 + 1) * 256, (x1 - x0 + 1) * 256), np.nan, np.float32)
     for (x, y), path in zip(keys, paths):
-        try:
-            with Image.open(path) as img:
-                tile = decode_terrarium(img)
-        except OSError:
-            path.unlink(missing_ok=True)
-            path = await sources.terrarium_tile(z, x, y)
-            with Image.open(path) as img:
-                tile = decode_terrarium(img)
+        tile = await _decode_cached(path, decode_terrarium, lambda x=x, y=y, z=z: sources.terrarium_tile(z, x, y))
         r, c = (y - y0) * 256, (x - x0) * 256
         mosaic[r:r + 256, c:c + 256] = tile
 
@@ -202,6 +200,79 @@ def aggregate_classes(classes, lat_rows, lon_cols, lat0, lon0, radius_m, step, n
         "covered": covered.reshape(n, n),
         "unknown_share": unknown_share,
     }
+
+
+# --------------------------------------------------------------------------
+# Ширина воды: узкие ручьи vs широкие русла (эрозия/дилатация пикселей)
+# --------------------------------------------------------------------------
+def _shift_bool(a: np.ndarray, di: int, dj: int) -> np.ndarray:
+    """Сдвиг маски с заполнением False: out[i, j] = a[i + di, j + dj]."""
+    h, w = a.shape
+    out = np.zeros_like(a)
+    i0, i1 = max(0, -di), min(h, h - di)
+    j0, j1 = max(0, -dj), min(w, w - dj)
+    if i1 > i0 and j1 > j0:
+        out[i0:i1, j0:j1] = a[i0 + di:i1 + di, j0 + dj:j1 + dj]
+    return out
+
+
+def _water_wide_narrow(water: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Маска воды -> (широкая, узкая) на пикселях.
+
+    Эрозия 4-соседством (WATER_ERODE_PX) убирает ручьи шириной 1–2 px;
+    выжившее ядро — русло шире порога; дилатация возвращает берега.
+    """
+    core = water
+    for _ in range(int(config.WATER_ERODE_PX)):
+        core = (core & _shift_bool(core, 1, 0) & _shift_bool(core, -1, 0)
+                & _shift_bool(core, 0, 1) & _shift_bool(core, 0, -1))
+    wide = core
+    for _ in range(int(config.WATER_DILATE_PX)):
+        wide = (wide | _shift_bool(wide, 1, 0) | _shift_bool(wide, -1, 0)
+                | _shift_bool(wide, 0, 1) | _shift_bool(wide, 0, -1))
+    wide = wide & water
+    return wide, water & ~wide
+
+
+def aggregate_water(classes, lat_rows, lon_cols, lat0, lon0, radius_m, step, n):
+    """Доли широкой и узкой воды по клеткам (эрозия/дилатация полосами по строкам)."""
+    rows_i, rows_ok = _grid_rows(lat_rows, lat0, radius_m, step, n)
+    cols_j, cols_ok = _grid_cols(lon_cols, lon0, lat0, radius_m, step, n)
+    j_idx = np.nonzero(cols_ok)[0]
+    nn = n * n
+    wide_sum = np.zeros(nn, dtype=np.float64)
+    narrow_sum = np.zeros(nn, dtype=np.float64)
+    total = np.zeros(nn, dtype=np.float64)
+    if j_idx.size:
+        j_lo, j_hi = int(j_idx[0]), int(j_idx[-1]) + 1
+        j_cell = cols_j[j_lo:j_hi]
+        pad = int(config.WATER_ERODE_PX) + int(config.WATER_DILATE_PX)
+        cos_lat = np.cos(np.radians(lat_rows)).astype(np.float64)
+        step_rows = max(1, _BLOCK_ELEMS // max(1, j_hi - j_lo))
+        h, w = classes.shape
+        for r0 in range(0, h, step_rows):
+            r1 = min(h, r0 + step_rows)
+            ur = np.nonzero(rows_ok[r0:r1])[0] + r0
+            if not ur.size:
+                continue
+            a0 = max(0, int(ur[0]) - pad)
+            a1 = min(h, int(ur[-1]) + 1 + pad)
+            c0 = max(0, j_lo - pad)
+            c1 = min(w, j_hi + pad)
+            water = classes[a0:a1, c0:c1] == 80
+            blk_wide, blk_narrow = _water_wide_narrow(water)
+            rs = slice(int(ur[0]) - a0, int(ur[-1]) + 1 - a0)
+            cs = slice(j_lo - c0, j_hi - c0)
+            cell = (rows_i[ur][:, None] * n + j_cell[None, :]).ravel()
+            wgt = np.repeat(cos_lat[ur], j_cell.size)
+            total += np.bincount(cell, weights=wgt, minlength=nn)
+            for mask, acc in ((blk_wide[rs, cs], wide_sum), (blk_narrow[rs, cs], narrow_sum)):
+                m = mask.ravel()
+                if m.any():
+                    acc += np.bincount(cell[m], weights=wgt[m], minlength=nn)
+    wide = np.divide(wide_sum, total, out=np.zeros(nn), where=total > 0).reshape(n, n).astype(np.float32)
+    narrow = np.divide(narrow_sum, total, out=np.zeros(nn), where=total > 0).reshape(n, n).astype(np.float32)
+    return wide, narrow
 
 
 def aggregate_scalar(values: np.ndarray, lat_rows, lon_cols, lat0, lon0, radius_m, step, n):

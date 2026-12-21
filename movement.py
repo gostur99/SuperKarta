@@ -99,7 +99,8 @@ RIVER_C_DAY = 3.50           # клетка с линией реки/ручья 
 RIVER_C_NIGHT = 11.67
 FORD_C_DAY = 2.50            # брод OSM: пересечение дешевле воды
 FORD_C_NIGHT = 8.33
-ROAD_ALIGN_TOL_DEG = 30.0    # допуск сонаправленности ребра и линии дороги
+NARROW_WATER_C_DAY = 6.0     # ручей/узкая вода (WorldCover): дорого, но проходимо
+NARROW_WATER_C_NIGHT = 20.0
 
 # Порог только для ФЛАГА «скорость вне диапазона калибровки», не ограничение.
 CALIBRATION_MIN_KMH = 0.80
@@ -122,12 +123,14 @@ MODEL_INFO: dict[str, object] = {
         "status": "часть классов приближённо перенесена с WorldCover; остальные — экспертные допущения",
     },
     "water": {
-        "status": "экспертное допущение: вода не барьер, а высокая стоимость; мост/брод дешевле",
+        "status": "экспертное допущение: широкая вода WorldCover (~>50–80 м) — барьер, кроме моста/брода OSM; "
+                  "узкая вода (ручьи) проходима с высоким C; мост/брод дешевле",
+        "wide_rule": "эрозия 1 px (ручьи 1–2 px исчезают) + дилатация 2 px; доля в клетке ≥ порога -> барьер",
+        "narrow_c": [NARROW_WATER_C_DAY, NARROW_WATER_C_NIGHT],
         "road_c": [ROAD_C_DAY, ROAD_C_NIGHT],
         "bridge_c": [BRIDGE_C_DAY, BRIDGE_C_NIGHT],
         "river_line_c": [RIVER_C_DAY, RIVER_C_NIGHT],
         "ford_c": [FORD_C_DAY, FORD_C_NIGHT],
-        "road_align_tol_deg": ROAD_ALIGN_TOL_DEG,
     },
     "tempo": {
         "status": "ручной множитель скорости оператора (оценка), по умолчанию 1.0; автоматических возрастных коэффициентов нет",
@@ -149,8 +152,9 @@ MODEL_INFO: dict[str, object] = {
 
 
 def tobler_speed_kmh(slope: np.ndarray | float) -> np.ndarray | float:
-    """Базовая скорость Тоблера по уклону s = dz/dx (м/м)."""
-    return 6.0 * np.exp(-3.5 * np.abs(np.asarray(slope, dtype=np.float64) + 0.05))
+    """Базовая скорость Тоблера по уклону s = dz/dx (м/м); сохраняет dtype массива."""
+    s = np.asarray(slope)
+    return 6.0 * np.exp(-3.5 * np.abs(s + 0.05))
 
 
 def cover_costs(

@@ -1,4 +1,4 @@
-"""Настройки источников геоданных, классов поверхностей и расчёта дальности.
+﻿"""Настройки источников геоданных, классов поверхностей и расчёта дальности.
 
 Коэффициенты движения и расписание ходовых часов — в movement.py,
 ядро расчёта достижимой области — в reach.py.
@@ -20,6 +20,12 @@ WORLDCOVER_TILE_DEG = 0.25          # размер тайла кэша в гра
 WORLDCOVER_TILE_PX = 1024           # ~27 м/пиксель (для расчёта долей классов)
 WORLDCOVER_UNKNOWN_LIMIT = 0.02     # доля непалитровых пикселей -> источник недоступен
 
+# --- Ширина воды по WorldCover (эрозия/дилатация нативных пикселей) ---
+WATER_ERODE_PX = 1                  # эрозия 4-соседством: ручьи 1–2 px исчезают, русла шире выживают
+WATER_DILATE_PX = 2                 # возврат берегов вокруг выжившего ядра русла
+WATER_WIDE_FRAC = 0.25              # доля широкой воды в клетке -> барьер (кроме моста/брода)
+WATER_NARROW_FRAC = 0.05            # доля узкой воды в клетке -> проходимо с высоким C
+
 # --- Оверлей для карты: отдельный запрос WMS почти в нативном разрешении ---
 OVERLAY_TARGET_M = 15.0             # желаемый размер пикселя оверлея, м
 OVERLAY_MIN_PX = 512
@@ -31,27 +37,33 @@ DEM_ZOOM = 10                       # ~73 м/пиксель на 61.5° с. ш.
 
 # --- OpenStreetMap через Overpass API ---
 OVERPASS_MIRRORS = [
+    "https://overpass.openstreetmap.fr/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ]
 OSM_TILE_DEG = 0.25
-OSM_TILE_LIMIT = 1500
-OSM_MAX_FEATURES = 3000
-OSM_CACHE_VERSION = 2
+OSM_TILE_MIN_DEG = 0.0078125  # при обрезке тайл делится на 4 (до ~0.9x0.4 км) — только густые города
+OSM_TILE_LIMIT = 5000         # выше старого 1500: меньше молчаливых обрезаний
+OSM_MAX_FEATURES = 3000       # только для отображения на карте
+OSM_CACHE_VERSION = 7         # тайлы с уровнем деления (d0..d5), склеенный результат в родителе
+OSM_MIRROR_FAILS = 3          # ошибок подряд, после которых зеркало ставится на паузу
+OSM_MIRROR_COOLDOWN_S = 120.0  # упавшее зеркало не трогаем столько секунд
 
 # --- Сеть и ограничения времени ---
 TILE_CONCURRENCY = 3      # одновременно качаемых тайлов (WMS, Terrarium)
-OSM_CONCURRENCY = 3       # одновременно запросов к Overpass
+OSM_CONCURRENCY = 6       # одновременно запросов к Overpass
 REQUEST_TIMEOUT = 15.0    # таймаут одной попытки скачать тайл, с
 OVERLAY_TIMEOUT = 30.0    # таймаут запроса оверлея WMS (PNG до 2048 px), с
-OSM_MIRROR_TIMEOUT = 10.0 # таймаут одного зеркала Overpass, с
+OSM_MIRROR_TIMEOUT = 15.0 # таймаут одного зеркала Overpass, с
 LAYER_TIMEOUT = 40.0      # общий дедлайн на слой покрытия/рельефа, с
-OSM_TIMEOUT = 35.0        # общий дедлайн на запрос OSM, с
+OSM_TIMEOUT = 120.0       # общий дедлайн на запрос OSM, с
 USER_AGENT = "SuperKarta/0.1 (student prototype; contact: local)"
 
 # --- Кэш на диске ---
 CACHE_VERSION = 3         # менять при изменении палитры/формата: старый кэш не используется
+GRID_CACHE_VERSION = 2    # версия кэша сеток расчёта (добавлены доли ширины воды)
 CACHE_KEEP_RESULTS = 100  # сколько последних расчётов (сетки + оверлеи) хранить
 CACHE_MAX_MB = 300        # общий предел размера папки cache/
 
@@ -94,13 +106,16 @@ M_PER_DEG_LON_EQ = 111320.0
 # --- Сетка расчёта ---
 DEFAULT_GRID = 512
 MIN_RADIUS_KM = 1.0
-MAX_RADIUS_KM = 60.0
+MAX_RADIUS_KM = 120.0
 DEFAULT_RADIUS_KM = 15.0
+LARGE_RADIUS_KM = 60.0          # с этого радиуса шаг сетки не должен быть грубее
+LARGE_RADIUS_GRID = 1024
 
 # --- Расчёт дальности ухода ---
 MIN_HOURS = 0.5
-MAX_HOURS = 72.0
+MAX_HOURS = 48.0
 DEFAULT_HOURS = 24.0
+MAX_TEMPO = 1.5
 DEFAULT_TZ_OFFSET_H = 3.0       # Коми/Москва (UTC+3); дата-время без пояса трактуется в нём
 MAX_REACH_GRID = 1024
 

@@ -50,6 +50,13 @@ class AnalyzeRequest(BaseModel):
     n: int = Field(default=config.DEFAULT_GRID, ge=64, le=512)
 
 
+class LandcoverOverlayRequest(BaseModel):
+    lat: float = Field(ge=-85, le=85)
+    lon: float = Field(ge=-180, le=180)
+    radius_km: float = Field(default=config.DEFAULT_RADIUS_KM, ge=config.MIN_RADIUS_KM, le=config.MAX_RADIUS_KM)
+    n: int = Field(default=config.DEFAULT_GRID, ge=64, le=512)
+
+
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(config.STATIC_DIR / "index.html")
@@ -76,7 +83,7 @@ def health() -> dict:
         "providers": {
             "landcover": "ESA WorldCover 10m 2021 via WMS Terrascope",
             "dem": f"Terrarium (Mapzen/AWS), zoom {config.DEM_ZOOM}",
-            "osm": "Overpass API (kumi.systems / private.coffee / maps.mail.ru)",
+            "osm": "Overpass API (" + ", ".join(config.OVERPASS_MIRRORS) + ")",
         },
         "cache": {sub: count(sub) for sub in ("landcover", "dem", "osm", "overlays", "grids")},
     }
@@ -148,14 +155,39 @@ async def _timed(coro, timeout: float):
         return None, time.perf_counter() - t, f"{type(exc).__name__}: {exc}"
 
 
+async def _landcover_grid(lc_res, lc_err, lat, lon, radius_m, step_m, n):
+    """WorldCover -> (frac, ids, covered, display, unknown_share, error)."""
+    covered = np.zeros((n, n), dtype=bool)
+    display = np.full((n, n), config.UNKNOWN_CLASS, dtype=np.uint8)
+    if lc_err is not None:
+        return None, None, covered, display, None, lc_err
+    classes, lat_rows, lon_cols = lc_res
+    agg = await asyncio.to_thread(
+        grid.aggregate_classes, classes, lat_rows, lon_cols, lat, lon, radius_m, step_m, n
+    )
+    unknown_share = agg["unknown_share"]
+    if unknown_share > config.WORLDCOVER_UNKNOWN_LIMIT:
+        err = f"доля неизвестных пикселей {unknown_share:.1%} > порога {config.WORLDCOVER_UNKNOWN_LIMIT:.0%}"
+        return None, None, covered, display, unknown_share, err
+    frac, covered, ids = agg["frac"], agg["covered"], agg["ids"]
+    display = np.array(ids, dtype=np.uint8)[np.argmax(frac, axis=0)]
+    display[~covered] = config.UNKNOWN_CLASS
+    return frac, ids, covered, display, unknown_share, None
+
+
 async def _osm_raw_elements(bbox):
-    """Сырые элементы Overpass по тайлам bbox (с кэшем на диске)."""
+    """Сырые элементы Overpass по тайлам bbox (с кэшем на диске).
+
+    Возвращает (elements, tiles, failed, truncated, timed_out). Общий дедлайн
+    не отменяет уже полученные тайлы: частичный результат сохраняется.
+    """
     lat_min, lon_min, lat_max, lon_max = bbox
     deg = config.OSM_TILE_DEG
     i0, i1 = math.floor(lat_min / deg), math.floor(lat_max / deg)
     j0, j1 = math.floor(lon_min / deg), math.floor(lon_max / deg)
     keys = [(i, j) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1)]
     tasks = [asyncio.create_task(sources.osm_tile(i, j)) for i, j in keys]
+    pending = []
     try:
         _, pending = await asyncio.wait(tasks, timeout=config.OSM_TIMEOUT)
         for t in pending:
@@ -163,9 +195,10 @@ async def _osm_raw_elements(bbox):
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
     finally:
-        # отмена запроса клиентом тоже не должна оставлять задачи висеть в фоне
+        # Отменяем только незавершённые; готовые результаты уже в tasks.
         for t in tasks:
-            t.cancel()
+            if not t.done():
+                t.cancel()
 
     datas: list[dict] = []
     first_err: BaseException | None = None
@@ -179,16 +212,18 @@ async def _osm_raw_elements(bbox):
             datas.append(t.result())
     failed = len(tasks) - len(datas)
     if not datas:
-        raise RuntimeError(f"все тайлы Overpass недоступны: {first_err or 'таймаут'}")
+        reason = "таймаут" if pending else (first_err or "нет данных")
+        raise RuntimeError(f"все тайлы Overpass недоступны: {reason}")
 
     elements = [el for data in datas for el in data.get("elements", [])]
-    return elements, len(keys), failed
+    truncated = sum(1 for data in datas if data.get("_truncated"))
+    return elements, len(keys), failed, truncated, bool(pending)
 
 
 async def _load_osm(bbox):
-    elements, tiles, failed = await _osm_raw_elements(bbox)
+    elements, tiles, failed, truncated, timed_out = await _osm_raw_elements(bbox)
     geojson, counts = sources.osm_to_geojson(elements, config.OSM_MAX_FEATURES, bbox=bbox)
-    return geojson, counts, tiles, failed
+    return geojson, counts, tiles, failed, truncated, timed_out
 
 
 def _round(v: float | None, digits: int = 4) -> float | None:
@@ -206,6 +241,17 @@ def _save_png(img: Image.Image, path: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _landcover_overlay_key(lat: float, lon: float, radius_km: float, n: int) -> str:
+    return hashlib.md5(f"v{config.CACHE_VERSION}_{lat:.5f}_{lon:.5f}_{radius_km}_{n}".encode()).hexdigest()[:16]
+
+
+def _overlay_paths(key: str, radius_km: float) -> tuple[int, Path, Path]:
+    display_px = grid.overlay_px_for(radius_km)
+    overlay_path = config.CACHE_DIR / "overlays" / f"{key}.png"
+    raw_path = config.CACHE_DIR / "landcover" / f"bbox_{key}_{display_px}.png"
+    return display_px, overlay_path, raw_path
+
+
 @app.post("/api/analyze")
 async def analyze(req: AnalyzeRequest) -> dict:
     started = time.perf_counter()
@@ -213,11 +259,8 @@ async def analyze(req: AnalyzeRequest) -> dict:
     n = req.n
     step_m = 2.0 * radius_m / n
     bbox = grid.bbox_from_center(req.lat, req.lon, req.radius_km)
-    key = hashlib.md5(f"v{config.CACHE_VERSION}_{req.lat:.5f}_{req.lon:.5f}_{req.radius_km}_{n}".encode()).hexdigest()[:16]
-
-    overlay_path = config.CACHE_DIR / "overlays" / f"{key}.png"
-    display_px = grid.overlay_px_for(req.radius_km)
-    raw_path = config.CACHE_DIR / "landcover" / f"bbox_{key}_{display_px}.png"
+    key = _landcover_overlay_key(req.lat, req.lon, req.radius_km, n)
+    display_px, overlay_path, raw_path = _overlay_paths(key, req.radius_km)
 
     async def _overlay_raw() -> bytes:
         try:
@@ -245,27 +288,11 @@ async def analyze(req: AnalyzeRequest) -> dict:
 
     async with _calc_lock:
         # ---- 1. Покрытие (WorldCover) ----
-        frac = np.zeros((len(config.CLASSES), n, n), dtype=np.float32)
-        display = np.full((n, n), config.UNKNOWN_CLASS, dtype=np.uint8)
-        covered = np.zeros((n, n), dtype=bool)
-        unknown_share = None
-
+        frac, ids, covered, display, unknown_share, lc_err = await _landcover_grid(
+            lc_res, lc_err, req.lat, req.lon, radius_m, step_m, n
+        )
+        lc_res = None  # мозаика больше не нужна
         lc_failed = lc_err is not None
-        if not lc_failed:
-            classes, lat_rows, lon_cols = lc_res
-            agg = await asyncio.to_thread(
-                grid.aggregate_classes, classes, lat_rows, lon_cols, req.lat, req.lon, radius_m, step_m, n
-            )
-            del classes, lat_rows, lon_cols, lc_res  # мозаика больше не нужна
-            unknown_share = agg["unknown_share"]
-            if unknown_share > config.WORLDCOVER_UNKNOWN_LIMIT:
-                lc_failed = True
-                lc_err = f"доля неизвестных пикселей {unknown_share:.1%} > порога {config.WORLDCOVER_UNKNOWN_LIMIT:.0%}"
-            else:
-                frac, covered = agg["frac"], agg["covered"]
-                ids = agg["ids"]
-                display = np.array(ids, dtype=np.uint8)[np.argmax(frac, axis=0)]
-                display[~covered] = config.UNKNOWN_CLASS
         if lc_failed:
             warnings.append("Покрытие WorldCover недоступно: классы поверхностей не определены.")
             layers["landcover"] = {"status": "unavailable", "error": lc_err, "seconds": round(lc_s, 2)}
@@ -341,8 +368,8 @@ async def analyze(req: AnalyzeRequest) -> dict:
         )
         # доли классов — float16, чтобы файл не разрастался
         if not lc_failed:
-            arrays["fractions"] = agg["frac"].astype(np.float16)
-            arrays["class_ids"] = np.array(agg["ids"], dtype=np.uint16)
+            arrays["fractions"] = frac.astype(np.float16)
+            arrays["class_ids"] = np.array(ids, dtype=np.uint16)
         if elevation is not None:
             arrays["elevation"] = elevation.astype(np.float32)
             arrays["slope"] = slope.astype(np.float32)
@@ -353,7 +380,7 @@ async def analyze(req: AnalyzeRequest) -> dict:
     # ---- Легенда с долями площади (цвет = цвет на карте) ----
     legend_rows = []
     if not lc_failed:
-        for k, cid in enumerate(agg["ids"]):
+        for k, cid in enumerate(ids):
             _rgb, name = config.CLASSES[cid]
             share = float(frac[k][covered].mean()) if covered.any() else 0.0
             legend_rows.append({"id": cid, "name": name, "rgb": list(config.DISPLAY_RGB[cid]), "share": round(share, 4)})
@@ -380,13 +407,78 @@ async def analyze(req: AnalyzeRequest) -> dict:
     }
 
 
+async def _ensure_landcover_overlay(lat: float, lon: float, radius_km: float, n: int) -> dict:
+    """Гарантирует PNG-оверлей WorldCover на заданный радиус (кэш -> WMS)."""
+    started = time.perf_counter()
+    bbox = grid.bbox_from_center(lat, lon, radius_km)
+    key = _landcover_overlay_key(lat, lon, radius_km, n)
+    display_px, overlay_path, raw_path = _overlay_paths(key, radius_km)
+    extent = [[bbox[0], bbox[1]], [bbox[2], bbox[3]]]
+    info = {
+        "px": display_px,
+        "m_per_px": round(2.0 * radius_km * 1000.0 / display_px, 1),
+        "source": "cache",
+        "seconds": 0.0,
+    }
+    if not (overlay_path.exists() and overlay_path.stat().st_size > 0):
+        raw_png = None
+        try:
+            raw_png = await asyncio.to_thread(raw_path.read_bytes)
+        except FileNotFoundError:
+            pass
+        ov_s = 0.0
+        if raw_png is None:
+            raw_png, ov_s, ov_err = await _timed(
+                sources.worldcover_bbox(*bbox, display_px), config.OVERLAY_TIMEOUT
+            )
+            if raw_png is not None:
+                await asyncio.to_thread(sources.atomic_write_bytes, raw_path, raw_png)
+            else:
+                raise RuntimeError(ov_err or "оверлей WMS не получен")
+        t0 = time.perf_counter()
+        try:
+            with Image.open(io.BytesIO(raw_png)) as raw:
+                raw.load()
+                recolored, bad = await asyncio.to_thread(grid.recolor, raw)
+            if bad > config.WORLDCOVER_UNKNOWN_LIMIT:
+                raise RuntimeError(f"непалитровых пикселей {bad:.1%}")
+            await asyncio.to_thread(_save_png, recolored, overlay_path)
+            info["source"] = "wms"
+            info["fetch_seconds"] = round(ov_s, 2)
+        except Exception as exc:
+            raw_path.unlink(missing_ok=True)  # не держим битый кэш оверлея
+            raise RuntimeError(str(exc)) from exc
+        info["seconds"] = round(time.perf_counter() - t0, 2)
+        await asyncio.to_thread(prune_cache)
+    return {
+        "key": key,
+        "radius_km": radius_km,
+        "extent": extent,
+        "overlay_url": f"/api/overlay/{key}.png",
+        "overlay": info,
+        "seconds": round(time.perf_counter() - started, 2),
+    }
+
+
+@app.post("/api/landcover")
+async def landcover_overlay(req: LandcoverOverlayRequest) -> dict:
+    """Оверлей WorldCover на произвольный радиус (синхронизация карты с /api/reach)."""
+    try:
+        res = await _ensure_landcover_overlay(req.lat, req.lon, req.radius_km, req.n)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Оверлей WorldCover недоступен: {exc}"
+        ) from exc
+    return {"status": "ok", **res}
+
+
 @app.post("/api/osm")
 async def osm_layer(req: AnalyzeRequest) -> dict:
     """Линейные объекты OSM отдельным запросом: карта показывается, не дожидаясь Overpass."""
     started = time.perf_counter()
     bbox = grid.bbox_from_center(req.lat, req.lon, req.radius_km)
     try:
-        geojson, counts, tiles, failed = await _load_osm(bbox)
+        geojson, counts, tiles, failed, truncated, timed_out = await _load_osm(bbox)
     except Exception as exc:
         return {
             "status": "unavailable",
@@ -398,11 +490,17 @@ async def osm_layer(req: AnalyzeRequest) -> dict:
     warnings = []
     if failed:
         warnings.append(f"OSM: {failed} из {tiles} тайлов не загрузились — слой дорог неполный.")
+    if timed_out:
+        warnings.append(f"OSM: общий дедлайн {config.OSM_TIMEOUT:.0f} с истёк, часть тайлов не дождалась.")
+    if truncated:
+        warnings.append(f"OSM: {truncated} тайлов обрезаны лимитом {config.OSM_TILE_LIMIT} объектов — возможны пропуски.")
     return {
         "status": "ok",
         "seconds": round(time.perf_counter() - started, 2),
         "tiles": tiles,
         "failed_tiles": failed,
+        "truncated_tiles": truncated,
+        "timed_out": timed_out,
         "features": len(geojson["features"]),
         "counts": counts,
         "geojson": geojson,
@@ -420,7 +518,7 @@ class ReachRequest(BaseModel):
     mode: Literal["day_only", "round_the_clock"] = "day_only"
     start_datetime: str | None = None
     tz_offset_h: float = Field(default=config.DEFAULT_TZ_OFFSET_H, ge=-14, le=14)
-    tempo: float = Field(default=1.0, ge=0.25, le=3.0)
+    tempo: float = Field(default=1.0, ge=0.25, le=config.MAX_TEMPO)
     schedule: Literal["default", "none"] = "default"
     daily_budget_h: list[float] | None = None
     calibration_min_kmh: float = Field(default=movement.CALIBRATION_MIN_KMH, gt=0.05, le=20.0)
@@ -434,7 +532,7 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
     radius_m = radius_km * 1000.0
     step = 2.0 * radius_m / n
     bbox = grid.bbox_from_center(lat, lon, radius_km)
-    key = hashlib.md5(f"v{config.CACHE_VERSION}_{lat:.5f}_{lon:.5f}_{radius_km}_{n}".encode()).hexdigest()[:16]
+    key = hashlib.md5(f"v{config.GRID_CACHE_VERSION}_{lat:.5f}_{lon:.5f}_{radius_km}_{n}".encode()).hexdigest()[:16]
     path = config.CACHE_DIR / "grids" / f"{key}.npz"
 
     if path.exists():
@@ -442,11 +540,13 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
             with np.load(path, allow_pickle=False) as d:
                 keys = set(d.files)
                 if "covered" in keys and "classes" in keys:
-                    out = {
+                    return {
                         "key": key, "step_m": step, "bbox": bbox,
-                        "covered": np.array(d["covered"], dtype=bool),
                         "fractions": np.array(d["fractions"]) if "fractions" in keys else None,
                         "class_ids": np.array(d["class_ids"]) if "class_ids" in keys else None,
+                        "classes": np.array(d["classes"], dtype=np.uint8) if "classes" in keys else None,
+                        "water_wide": np.array(d["water_wide"], dtype=np.float32) if "water_wide" in keys else None,
+                        "water_narrow": np.array(d["water_narrow"], dtype=np.float32) if "water_narrow" in keys else None,
                         "elevation": np.array(d["elevation"], dtype=np.float32) if "elevation" in keys else None,
                         "seconds": 0.0,
                         "layers": {
@@ -458,7 +558,6 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
                                     "source": "кэш сетки", "seconds": 0.0},
                         },
                     }
-                    return out
         except Exception:
             pass  # битый кэш — пересчитаем
 
@@ -467,30 +566,18 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
         _timed(grid.load_landcover(bbox), config.LAYER_TIMEOUT),
         _timed(grid.load_terrain(bbox), config.LAYER_TIMEOUT),
     )
-    warnings: list[str] = []
     layers: dict = {}
-    frac = None
-    ids = None
-    covered = np.zeros((n, n), dtype=bool)
-    display = np.full((n, n), config.UNKNOWN_CLASS, dtype=np.uint8)
-    unknown_share = None
-
-    lc_failed = lc_err is not None
-    if not lc_failed:
-        classes, lat_rows, lon_cols = lc_res
-        agg = await asyncio.to_thread(
-            grid.aggregate_classes, classes, lat_rows, lon_cols, lat, lon, radius_m, step, n
+    frac, ids, covered, display, unknown_share, lc_err = await _landcover_grid(
+        lc_res, lc_err, lat, lon, radius_m, step, n
+    )
+    water_wide = water_narrow = None
+    if lc_err is None and lc_res is not None:
+        classes_px, lat_rows_px, lon_cols_px = lc_res
+        water_wide, water_narrow = await asyncio.to_thread(
+            grid.aggregate_water, classes_px, lat_rows_px, lon_cols_px, lat, lon, radius_m, step, n
         )
-        del classes, lat_rows, lon_cols, lc_res
-        unknown_share = agg["unknown_share"]
-        if unknown_share > config.WORLDCOVER_UNKNOWN_LIMIT:
-            lc_failed = True
-            lc_err = f"доля неизвестных пикселей {unknown_share:.1%} > порога {config.WORLDCOVER_UNKNOWN_LIMIT:.0%}"
-        else:
-            frac, covered, ids = agg["frac"], agg["covered"], agg["ids"]
-            display = np.array(ids, dtype=np.uint8)[np.argmax(frac, axis=0)]
-            display[~covered] = config.UNKNOWN_CLASS
-    if lc_failed:
+    lc_res = None  # мозаика больше не нужна
+    if lc_err is not None:
         layers["landcover"] = {"status": "unavailable", "error": lc_err, "seconds": round(lc_s, 2)}
     else:
         layers["landcover"] = {
@@ -518,6 +605,9 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
     if frac is not None:
         arrays["fractions"] = frac.astype(np.float16)
         arrays["class_ids"] = np.array(ids, dtype=np.uint16)
+    if water_wide is not None:
+        arrays["water_wide"] = water_wide.astype(np.float16)
+        arrays["water_narrow"] = water_narrow.astype(np.float16)
     if elevation is not None:
         arrays["elevation"] = elevation.astype(np.float32)
     try:
@@ -525,8 +615,10 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
     except Exception:
         pass  # кэш не критичен для расчёта
     return {
-        "key": key, "step_m": step, "bbox": bbox, "covered": covered,
-        "fractions": frac, "class_ids": ids, "elevation": elevation,
+        "key": key, "step_m": step, "bbox": bbox,
+        "fractions": frac, "class_ids": ids, "classes": display,
+        "water_wide": water_wide, "water_narrow": water_narrow,
+        "elevation": elevation,
         "seconds": round(time.perf_counter() - t0, 2), "layers": layers,
     }
 
@@ -561,11 +653,13 @@ async def reach_api(req: ReachRequest) -> dict:
     final_res = None
     final_osm = None
     final_expert = None
-    final_osm_info = {"elements": 0, "tiles": 0, "failed": 0}
+    final_osm_info = {"elements": 0, "tiles": 0, "failed": 0, "truncated": 0, "timed_out": False}
     expanded_from = None
 
     async with _calc_lock:
         for _attempt in range(12):
+            # С R≥60 км шаг не грубее ~117 м: принудительно n=1024.
+            n = max(n, config.LARGE_RADIUS_GRID) if radius >= config.LARGE_RADIUS_KM else n
             g = await _reach_grid(req.lat, req.lon, radius, n)
             radius_m = radius * 1000.0
             bbox = g["bbox"]
@@ -596,15 +690,30 @@ async def reach_api(req: ReachRequest) -> dict:
                     local_crit.append(f"Рельеф: {missing} клеток без высот — уклон для них не учтён.")
 
             try:
-                elements, tiles, failed = await _osm_raw_elements(bbox)
+                elements, tiles, failed, truncated, timed_out = await _osm_raw_elements(bbox)
             except Exception as exc:
-                elements, tiles, failed = [], 0, 0
-                local_crit.append(f"OSM недоступен ({exc}): дороги, водотоки, мосты и броды не учтены.")
+                elements, tiles, failed, truncated, timed_out = [], 0, 0, 0, False
+                local_crit.append(
+                    f"OSM недоступен ({exc}): дороги, водотоки, мосты и броды не учтены; "
+                    "широкая вода считается непроходимой."
+                )
             if failed:
-                local_crit.append(f"OSM: {failed} из {tiles} тайлов не загрузились — объекты неполные.")
+                local_crit.append(
+                    f"OSM: {failed} из {tiles} тайлов не загрузились — объекты неполные"
+                    " (мосты на них могут отсутствовать, широкая вода тогда непроходима)."
+                )
+            if timed_out:
+                local_crit.append(f"OSM: общий дедлайн {config.OSM_TIMEOUT:.0f} с истёк, часть тайлов не дождалась.")
+            if truncated:
+                local_crit.append(
+                    f"OSM: {truncated} тайлов обрезаны лимитом {config.OSM_TILE_LIMIT} объектов — возможны пропуски."
+                )
             osm = await asyncio.to_thread(
                 reach.rasterize_osm, elements, req.lat, req.lon, radius_m, g["step_m"], n
             )
+            ww, wn = g.get("water_wide"), g.get("water_narrow")
+            water_wide = None if ww is None else (ww >= config.WATER_WIDE_FRAC)
+            water_narrow = None if wn is None else (wn >= config.WATER_NARROW_FRAC)
 
             res = await asyncio.to_thread(
                 reach.compute_reach,
@@ -615,17 +724,22 @@ async def reach_api(req: ReachRequest) -> dict:
                 start_datetime=start_dt, steep_slope=req.steep_slope_threshold,
                 calibration_min_kmh=req.calibration_min_kmh,
                 profile_step_h=req.profile_step_h,
+                water_wide=water_wide, water_narrow=water_narrow,
             )
             touched = reach.edge_reached(res["reach_at_T"])
             runs.append({
                 "radius_km": radius, "edge_reached": touched,
                 "R_max_km": res["metrics"]["R_max_km"],
+                "grid": n,
                 "seconds": round(time.perf_counter() - started, 2),
             })
             final, final_res = g, res
             final_osm = osm
             final_expert = expert_day
-            final_osm_info = {"elements": len(elements), "tiles": tiles, "failed": failed}
+            final_osm_info = {
+                "elements": len(elements), "tiles": tiles, "failed": failed,
+                "truncated": truncated, "timed_out": timed_out,
+            }
             if touched and req.auto_expand and radius < config.MAX_RADIUS_KM - 1e-6:
                 if expanded_from is None:
                     expanded_from = radius
@@ -636,10 +750,34 @@ async def reach_api(req: ReachRequest) -> dict:
             break
 
     assert final is not None and final_res is not None
+    surface_n = min(n, 512)
+    surface = None
+    try:
+        surface = await _ensure_landcover_overlay(req.lat, req.lon, radius, surface_n)
+    except Exception:
+        classes = final.get("classes")
+        if classes is not None:
+            key = _landcover_overlay_key(req.lat, req.lon, radius, surface_n)
+            bbox_s = final["bbox"]
+            _, overlay_path, _ = _overlay_paths(key, radius)
+            try:
+                img = await asyncio.to_thread(grid.class_overlay, classes)
+                await asyncio.to_thread(_save_png, img, overlay_path)
+                surface = {
+                    "key": key,
+                    "radius_km": radius,
+                    "extent": [[bbox_s[0], bbox_s[1]], [bbox_s[2], bbox_s[3]]],
+                    "overlay_url": f"/api/overlay/{key}.png",
+                    "overlay": {"px": int(classes.shape[1]), "source": "grid", "seconds": 0.0},
+                }
+            except Exception:
+                surface = None
     bbox = final["bbox"]
     elements = final_osm_info["elements"]
     tiles = final_osm_info["tiles"]
     failed = final_osm_info["failed"]
+    truncated = final_osm_info["truncated"]
+    timed_out = final_osm_info["timed_out"]
     osm = final_osm
     expert_day = final_expert
     metrics = dict(final_res["metrics"])
@@ -675,22 +813,36 @@ async def reach_api(req: ReachRequest) -> dict:
         f"Темп k={req.tempo:g} — ручная оценка оператора (автоматических возрастных коэффициентов нет).",
         "Скорость: Тоблер (1993) по уклону; покров: de Gruchy et al. (2017) приближённо перенесён на WorldCover; "
         "классы без измерений (лес/тайга, снег, вода, пашня, мхи) — экспертные допущения.",
-        "Вода не барьер: переход очень дорогой; дорога/тропа даёт pavement только на ребре вдоль линии OSM; "
-        "мост — настил, брод дешевле воды (допущения).",
+        "Вода: широкая (WorldCover, русло шире ~50–80 м, доля в клетке ≥ "
+        f"{config.WATER_WIDE_FRAC:g}) — непроходима, кроме моста/брода OSM; узкая (ручьи) — проходима "
+        "с высоким C; дорога/тропа даёт pavement только на ребре вдоль линии OSM; мост — настил, "
+        "брод дешевле воды (допущения).",
         "Погода и сезон не учтены (снег/лёд — только классом покрова WorldCover).",
         "Коэффициенты не откалиброваны на случаях Коми/России; публичной пообъектной базы нет.",
         f"Скорость ниже {req.calibration_min_kmh:g} км/ч только помечается флагом; глобального минимума скорости нет.",
-        "Область — модельная достижимость, не вероятность; форма на 8-связной сетке слегка восьмиугольная.",
+        "Область — модельная достижимость, не вероятность; форма на 16-связной сетке (8 соседей + ходы конём) ближе к кругу, но остаётся дискретной.",
     ])
 
     if reach.edge_reached(final_res["reach_at_T"]):
         critical.append(
             f"Край области (R={radius:g} км) достигнут при T={req.t_hours:g} ч — за границей квадрата тоже могли двигаться; "
-            "увеличьте радиус (лимит 60 км) или уменьшите T."
+            f"увеличьте радиус (лимит {config.MAX_RADIUS_KM:g} км) или уменьшите T."
+        )
+    active_h = sum(b - a for a, b in final_res["allowed_intervals_h"])
+    model_max_km = 6.0 * req.tempo * active_h
+    if budgets is None and model_max_km > radius * math.sqrt(2.0) * 1.02:
+        critical.append(
+            f"schedule=none: верхняя оценка пути {model_max_km:.0f} км больше диагонали квадрата "
+            f"({radius * math.sqrt(2.0):.0f} км) — результат является нижней оценкой, реальное удаление может быть больше."
         )
 
     extent = [[bbox[0], bbox[1]], [bbox[2], bbox[3]]]
     overlay_url = _reach_png_data_url(final_res, req.t_hours)
+    overlay_payload = {"data_url": overlay_url, "extent": extent}
+    if surface is not None:
+        overlay_payload["surface_url"] = surface["overlay_url"]
+        overlay_payload["surface_extent"] = surface["extent"]
+        overlay_payload["surface"] = surface.get("overlay")
     return {
         "status": "ok",
         "seconds": round(time.perf_counter() - started, 2),
@@ -713,6 +865,7 @@ async def reach_api(req: ReachRequest) -> dict:
         "layers": final["layers"],
         "osm": {
             "elements": elements, "tiles": tiles, "failed_tiles": failed,
+            "truncated_tiles": truncated, "timed_out": timed_out,
             "road_cells": osm["road_cells"], "river_cells": osm["river_cells"],
             "ford_cells": osm["ford_cells"], "bridge_cells": osm["bridge_cells"],
         },
@@ -721,7 +874,7 @@ async def reach_api(req: ReachRequest) -> dict:
             "allowed_intervals_h": final_res["allowed_intervals_h"],
             "daylight_intervals_h": final_res["daylight_intervals_h"],
         },
-        "overlay": {"data_url": overlay_url, "extent": extent},
+        "overlay": overlay_payload,
         "model": {
             "cover_table": movement.table_summary(),
             "info": movement.MODEL_INFO,

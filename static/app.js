@@ -1,10 +1,14 @@
 "use strict";
 
-const ANALYZE_TIMEOUT_MS = 60000;
-const OSM_TIMEOUT_MS = 60000;
-const REACH_TIMEOUT_MS = 240000;
+const ANALYZE_TIMEOUT_MS = 120000;
+const OSM_TIMEOUT_MS = 150000;
+const REACH_TIMEOUT_MS = 600000;
 
 const map = L.map("map", { center: [61.67, 50.82], zoom: 9, zoomControl: true });
+// Порядок слоёв: поверхности (WorldCover) -> достижимость -> линии OSM.
+for (const [name, z] of [["surfacePane", 410], ["reachPane", 420], ["osmPane", 430]]) {
+  map.createPane(name).style.zIndex = String(z);
+}
 
 const osmLayer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
@@ -24,14 +28,20 @@ const state = {
   marker: null,
   circle: null,
   overlay: null,
+  overlayRadiusKm: null,
   osmFeatures: null,
   layers: {},
   warnings: [],
+  osmWarnings: [],
   busy: false,
   abort: null,   // AbortController текущего клика (анализ + OSM)
+  osmSeq: 0,
+  osmAbort: null, // фоновое обновление OSM при синхронизации радиуса
+  syncSeq: 0,
   reachLayers: [],
   reachBusy: false,
   reachSeq: 0,
+  reachAbort: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -56,7 +66,7 @@ function setPoint(lat, lon) {
 
   const radius = Number(el("radius").value) * 1000;
   if (state.circle) state.circle.setLatLng([lat, lon]).setRadius(radius);
-  else state.circle = L.circle([lat, lon], { radius, color: "#1f6feb", weight: 1, fill: false, dashArray: "4 4" }).addTo(map);
+  else state.circle = L.circle([lat, lon], { radius, color: "#1f6feb", weight: 1, fill: false, dashArray: "4 4", pane: "reachPane" }).addTo(map);
 }
 
 map.on("click", (e) => {
@@ -88,9 +98,15 @@ const KIND_STYLE = {
 function drawFeatures(geojson) {
   if (state.osmFeatures) map.removeLayer(state.osmFeatures);
   state.osmFeatures = L.geoJSON(geojson, {
+    pane: "osmPane",
     style: (f) => KIND_STYLE[f.properties.kind] || { color: "#64748b", weight: 1 },
     pointToLayer: (f, latlng) =>
-      L.circleMarker(latlng, { radius: 4, color: (KIND_STYLE[f.properties.kind] || { color: "#64748b" }).color, fillOpacity: 0.8 }),
+      L.circleMarker(latlng, {
+        radius: 4,
+        color: (KIND_STYLE[f.properties.kind] || { color: "#64748b" }).color,
+        fillOpacity: 0.8,
+        pane: "osmPane",
+      }),
     onEachFeature: (f, layer) => {
       const name = f.properties.name ? ` — ${f.properties.name}` : "";
       layer.bindTooltip(f.properties.kind + name, { sticky: true });
@@ -131,6 +147,8 @@ function renderLayers() {
       extra.push(`объектов ${info.features}`);
       extra.push(Object.entries(info.counts).map(([k, v]) => `${k}: ${v}`).join(", "));
       if (info.failed_tiles) extra.push(`не загрузилось тайлов: ${info.failed_tiles}`);
+      if (info.truncated_tiles) extra.push(`обрезано тайлов: ${info.truncated_tiles}`);
+      if (info.timed_out) extra.push("истёк общий дедлайн");
     }
     return `<div class="layer"><b>${label}</b>: <span class="ok">ок</span> ${extra.join(" · ")} <span class="small">(${info.seconds} с)</span></div>`;
   });
@@ -169,25 +187,88 @@ async function postJson(url, body, signal, timeoutMs) {
   }
 }
 
-async function loadOsm(body, ctrl) {
-  setStatus("Карта поверхностей готова. Догружаю OSM: дороги, реки, мосты…");
+function applySurfaceOverlay(url, extent, radiusKm) {
+  if (!url || !extent) return;
+  if (state.overlay) map.removeLayer(state.overlay);
+  state.overlay = L.imageOverlay(`${url}?t=${Date.now()}`, extent, {
+    opacity: Number(el("opacity").value) / 100,
+    interactive: false,
+    pane: "surfacePane",
+  }).addTo(map);
+  state.overlayRadiusKm = radiusKm;
+  if (state.circle) state.circle.setRadius(radiusKm * 1000);
+}
+
+async function requestOsm(body, ctrl, isCurrent, statusText) {
+  const seq = ++state.osmSeq;
+  setStatus(statusText);
   try {
     const data = await postJson("/api/osm", body, ctrl.signal, OSM_TIMEOUT_MS);
-    if (state.abort !== ctrl) return;   // клик устарел — его отменили
+    if (!isCurrent() || seq !== state.osmSeq) return;
+    let newWarnings = data.warnings || [];
+    if (data.status !== "ok") {
+      newWarnings = [`OSM (R=${body.radius_km} км): ${data.error || "недоступен"} — линии не показаны.`];
+      if (state.osmFeatures) {
+        map.removeLayer(state.osmFeatures);
+        state.osmFeatures = null;
+      }
+    }
+    state.warnings = state.warnings.filter((w) => !state.osmWarnings.includes(w)).concat(newWarnings);
+    state.osmWarnings = newWarnings;
     state.layers.osm = data.status === "ok"
       ? data
       : { status: "unavailable", error: data.error, seconds: data.seconds };
     if (data.status === "ok") drawFeatures(data.geojson);
-    state.warnings = state.warnings.concat(data.warnings || []);
     renderLayers();
     renderWarnings();
     setStatus(`Готово: поверхности + OSM (${data.seconds} с)`);
   } catch (err) {
-    if (state.abort !== ctrl) return;
+    if (!isCurrent() || seq !== state.osmSeq) return;
+    if (state.osmFeatures) {
+      map.removeLayer(state.osmFeatures);
+      state.osmFeatures = null;
+    }
+    const msg = `OSM (R=${body.radius_km} км): ${describeError(err)} — линии не показаны.`;
+    state.warnings = state.warnings.filter((w) => !state.osmWarnings.includes(w)).concat(msg);
+    state.osmWarnings = [msg];
     state.layers.osm = { status: "unavailable", error: describeError(err), seconds: 0 };
     renderLayers();
+    renderWarnings();
     setStatus("Поверхности готовы, OSM недоступен", true);
   }
+}
+
+function loadOsm(body, ctrl) {
+  return requestOsm(
+    body,
+    ctrl,
+    () => state.abort === ctrl,
+    "Карта поверхностей готова. Догружаю OSM: дороги, реки, мосты…",
+  );
+}
+
+function cancelSync() {
+  state.syncSeq += 1;
+  if (state.osmAbort) {
+    state.osmAbort.abort();
+    state.osmAbort = null;
+  }
+}
+
+async function syncOsmToRadius(lat, lon, radiusKm) {
+  cancelSync();
+  const token = state.syncSeq;
+  const ctrl = new AbortController();
+  state.osmAbort = ctrl;
+  const isCurrent = () => token === state.syncSeq && state.osmAbort === ctrl;
+  const n = Math.min(512, Number(el("gridsize").value));
+  await requestOsm(
+    { lat, lon, radius_km: radiusKm, n },
+    ctrl,
+    isCurrent,
+    `Карта поверхностей: R=${radiusKm} км. Догружаю OSM: дороги, реки, мосты…`,
+  );
+  if (state.osmAbort === ctrl) state.osmAbort = null;
 }
 
 function clearReach() {
@@ -225,32 +306,34 @@ function renderReach(data) {
   const m = data.metrics;
   const f = data.flags || {};
   const ext = data.overlay.extent;
-  const img = L.imageOverlay(data.overlay.data_url, ext, { opacity: 0.85, interactive: false }).addTo(map);
+  const img = L.imageOverlay(data.overlay.data_url, ext, { opacity: 0.85, interactive: false, pane: "reachPane" }).addTo(map);
   const circle = L.circle([data.params.lat, data.params.lon], {
-    radius: m.R_max_km * 1000, color: "#b91c1c", weight: 2, dashArray: "6 6", fill: false,
+    radius: m.R_max_km * 1000, color: "#b91c1c", weight: 2, dashArray: "6 6", fill: false, pane: "reachPane",
   }).addTo(map);
   const far = L.circleMarker([m.far_point.lat, m.far_point.lon], {
-    radius: 5, color: "#7c3aed", fillColor: "#7c3aed", fillOpacity: 1,
+    radius: 5, color: "#7c3aed", fillColor: "#7c3aed", fillOpacity: 1, pane: "reachPane",
   }).addTo(map).bindTooltip(`Макс. дальность ${m.R_max_km} км, прибытие ${m.far_point.arrival_h} ч`);
-  const path = L.polyline(m.path, { color: "#7c3aed", weight: 3, opacity: 0.9 }).addTo(map);
+  const path = L.polyline(m.path, { color: "#7c3aed", weight: 3, opacity: 0.9, pane: "reachPane" }).addTo(map);
   state.reachLayers = [img, circle, far, path];
 
-  const dirs = m.R_by_direction["8"].map((d) => `<tr><td>${d.dir}</td><td>${d.r_km.toFixed(1)} км</td></tr>`).join("");
+  const dirs8 = m.R_by_direction["8"].map((d) => `<tr><td>${d.dir}</td><td>${d.r_km.toFixed(1)} км</td></tr>`).join("");
+  const dirs16 = (m.R_by_direction["16"] || []).map((d) => `<tr><td>${d.dir}</td><td>${d.r_km.toFixed(1)} км</td></tr>`).join("");
   const flagNote = f.below_calibration_cells > 0
     ? `<p class="small">Оранжевым: ${f.below_calibration_cells} клеток (${(f.below_calibration_share * 100).toFixed(1)}%) со скоростью ниже ${f.calibration_min_kmh} км/ч — флаг «вне диапазона калибровки», не запрет.</p>`
     : "";
   el("reachSummary").innerHTML = `
     <div class="reach-nums">
-      <div><b>${m.R_max_km.toFixed(2)} км</b><span>R_max — макс. дальность по прямой</span></div>
+      <div><b>${m.R_max_km.toFixed(2)} км</b><span>R_max — максимальное удаление по прямой</span></div>
       <div><b>${m.L_max_km.toFixed(2)} км</b><span>L_max — длина пути по предшественникам</span></div>
       <div><b>${m.area_km2.toFixed(1)} км²</b><span>площадь достижимой области</span></div>
       <div><b>${m.R_eff_km.toFixed(2)} км</b><span>R_eff = √(S/π), справочно</span></div>
     </div>
     <div class="reach-path">Макс. точка: ${m.far_point.lat.toFixed(5)}, ${m.far_point.lon.toFixed(5)} · прибытие ${m.far_point.arrival_h} ч · клеток ${m.reachable_cells}</div>
-    <table class="reach-table"><tr><th>Направление</th><th>R(θ)</th></tr>${dirs}</table>
+    <table class="reach-table"><tr><th>Направление</th><th>R(θ)</th></tr>${dirs8}</table>
+    <details><summary>16 румбов</summary><table class="reach-table"><tr><th>Направление</th><th>R(θ)</th></tr>${dirs16}</table></details>
     ${renderReachChart(m.R_by_time)}
     ${flagNote}
-    <p class="small">Цвет области: зелёный — прибытие раньше, синий — у предела T. Пунктир — круг R_max; фиолетовый — маршрут до самой удалённой клетки. Это модельная достижимость, не вероятность.</p>`;
+    <p class="small">Цвет области: зелёный — прибытие раньше, синий — у предела T. Пунктир — круг R_max; фиолетовый — маршрут до самой удалённой клетки. R — полусторона квадрата расчёта (не физический предел); это модельная достижимость, не вероятность.</p>`;
 
   const crit = (data.warnings && data.warnings.critical) || [];
   el("reachWarnings").innerHTML = crit.map((w) => `<div>⚠ ${w}</div>`).join("");
@@ -267,23 +350,29 @@ function renderReach(data) {
     </details>`;
   el("reachStatus").className = "status";
   const runs = data.runs ? data.runs.length : 1;
-  el("reachStatus").textContent = `Дальность за ${data.seconds} с · R=${data.params.radius_km} км${data.expanded ? ` (расширено, попыток ${runs})` : ""} · OSM объектов ${data.osm ? data.osm.elements : "?"}`;
+  el("reachStatus").textContent = `Дальность за ${data.seconds} с · R=${data.params.radius_km} км · сетка ${data.params.grid} (шаг ${data.params.step_m} м)${data.expanded ? ` · расширено, попыток ${runs}` : ""} · OSM объектов ${data.osm ? data.osm.elements : "?"}`;
 }
 
 async function runReach() {
   if (state.lat === null || state.reachBusy) return;
   state.reachBusy = true;
   const seq = ++state.reachSeq;
+  cancelSync();
+  if (state.reachAbort) state.reachAbort.abort();
+  const ctrl = new AbortController();
+  state.reachAbort = ctrl;
   el("runReach").disabled = true;
   const rs = el("reachStatus");
   rs.textContent = "Расчёт дальности: слои, OSM, Дейкстра…";
   rs.className = "status";
+  const radiusKm = Number(el("radius").value);
+  const n = radiusKm >= 60 ? 1024 : Number(el("gridsize").value);
   const body = {
     lat: state.lat,
     lon: state.lon,
     t_hours: Number(el("tHours").value),
-    radius_km: Number(el("radius").value),
-    n: Number(el("gridsize").value),
+    radius_km: radiusKm,
+    n,
     mode: el("reachMode").value,
     start_datetime: el("startDatetime").value || null,
     tz_offset_h: Number(el("tzOffset").value),
@@ -291,14 +380,24 @@ async function runReach() {
     schedule: el("schedule").value,
   };
   try {
-    const data = await postJson("/api/reach", body, null, REACH_TIMEOUT_MS);
+    const data = await postJson("/api/reach", body, ctrl.signal, REACH_TIMEOUT_MS);
     if (seq !== state.reachSeq) return;
     renderReach(data);
+    const finalR = data.params.radius_km;
+    if (state.overlayRadiusKm === null || Math.abs(finalR - state.overlayRadiusKm) > 1e-6) {
+      if (data.overlay.surface_url && data.overlay.surface_extent) {
+        applySurfaceOverlay(data.overlay.surface_url, data.overlay.surface_extent, finalR);
+      } else if (state.circle) {
+        state.circle.setRadius(finalR * 1000);
+      }
+      syncOsmToRadius(data.params.lat, data.params.lon, finalR);
+    }
   } catch (err) {
     if (seq !== state.reachSeq) return;
     rs.textContent = `Ошибка расчёта дальности: ${describeError(err)}`;
     rs.className = "status err";
   } finally {
+    if (state.reachAbort === ctrl) state.reachAbort = null;
     state.reachBusy = false;
     el("runReach").disabled = state.lat === null || state.busy;
   }
@@ -309,11 +408,16 @@ el("runReach").addEventListener("click", runReach);
 async function runAnalysis() {
   if (state.lat === null) return;
   if (state.abort) state.abort.abort();   // отменяем прошлый клик (анализ и OSM)
+  cancelSync();
   const ctrl = new AbortController();
   state.abort = ctrl;
   state.busy = true;
   runBtn.disabled = true;
   el("runReach").disabled = true;
+  if (state.reachAbort) {
+    state.reachAbort.abort();
+    state.reachAbort = null;
+  }
   state.reachSeq += 1;   // устаревший ответ /api/reach не должен рисоваться поверх нового клика
   clearReach();
   setStatus("Загрузка тайлов WorldCover и Terrarium…");
@@ -322,21 +426,18 @@ async function runAnalysis() {
     lat: state.lat,
     lon: state.lon,
     radius_km: Number(el("radius").value),
-    n: Number(el("gridsize").value),
+    n: Math.min(512, Number(el("gridsize").value)),
   };
 
   try {
     const data = await postJson("/api/analyze", body, ctrl.signal, ANALYZE_TIMEOUT_MS);
     if (state.abort !== ctrl) return;
 
-    if (state.overlay) map.removeLayer(state.overlay);
-    state.overlay = L.imageOverlay(`${data.overlay_url}?t=${Date.now()}`, data.extent, {
-      opacity: Number(el("opacity").value) / 100,
-      interactive: false,
-    }).addTo(map);
+    applySurfaceOverlay(data.overlay_url, data.extent, data.radius_km);
 
     state.layers = data.layers;
     state.warnings = data.warnings || [];
+    state.osmWarnings = [];
     renderLegend(data.legend);
     renderLayers();
     renderWarnings();

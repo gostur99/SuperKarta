@@ -15,7 +15,7 @@
     <p class="sub">Прототип: загрузка карты и типов поверхностей</p>
 
     <div class="row">
-      <label>Радиус, км
+      <label>R — полусторона квадрата, км
         <select id="radius">
           <option value="5">5</option>
           <option value="10">10</option>
@@ -23,15 +23,20 @@
           <option value="25">25</option>
           <option value="40">40</option>
           <option value="60">60</option>
+          <option value="80">80</option>
+          <option value="100">100</option>
+          <option value="120">120</option>
         </select>
       </label>
       <label>Сетка
         <select id="gridsize">
           <option value="256">256</option>
           <option value="512" selected>512</option>
+          <option value="1024">1024</option>
         </select>
       </label>
     </div>
+    <p class="small">Сетка для расчёта дальности: при R ≥ 60 км автоматически 1024 (шаг ≤ 234 м).</p>
 
     <div class="coords" id="coords">Кликните по карте, чтобы выбрать точку</div>
     <label class="opacity">Прозрачность слоя классов <span id="opacityVal">100%</span>
@@ -46,7 +51,7 @@
       <h2>Дальность ухода</h2>
       <div class="row">
         <label>Время T, ч
-          <input id="tHours" type="number" min="0.5" max="72" step="0.5" value="24">
+          <input id="tHours" type="number" min="0.5" max="48" step="0.5" value="24">
         </label>
         <label>Режим суток
           <select id="reachMode">
@@ -65,7 +70,7 @@
       </div>
       <div class="row">
         <label>Темп (оценка оператора)
-          <input id="tempo" type="number" min="0.25" max="3" step="0.05" value="1">
+          <input id="tempo" type="number" min="0.25" max="1.5" step="0.05" value="1">
         </label>
         <label>Ходовые часы
           <select id="schedule">
@@ -74,7 +79,7 @@
           </select>
         </label>
       </div>
-      <p class="small">Пустая дата — освещённость и ночь не учитываются. Автоматических возрастных коэффициентов нет.</p>
+      <p class="small">T ≤ 48 ч, R ≤ 120 км, темп 0.25–1.5. Пустая дата — освещённость и ночь не учитываются. Автоматических возрастных коэффициентов нет.</p>
       <button id="runReach" class="secondary" disabled>Рассчитать дальность</button>
       <div id="reachStatus" class="status"></div>
       <div id="reachWarnings"></div>
@@ -95,6 +100,6 @@
   </aside>
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>
