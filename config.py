@@ -1,7 +1,7 @@
-﻿"""Настройки источников геоданных, классов поверхностей и расчёта дальности.
+﻿"""Настройки источников геоданных, классов поверхностей и расчёта POC.
 
-Коэффициенты движения и расписание ходовых часов — в movement.py,
-ядро расчёта достижимой области — в reach.py.
+Коэффициенты движения — в movement.py, физика усталости — в fatigue.py,
+ядро симуляции частиц — в simulate.py.
 """
 from pathlib import Path
 
@@ -9,7 +9,7 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 CACHE_DIR = BASE_DIR / "cache"
 
-for _sub in ("landcover", "dem", "osm", "overlays", "grids"):
+for _sub in ("landcover", "dem", "osm", "overlays", "grids", "weather"):
     (CACHE_DIR / _sub).mkdir(parents=True, exist_ok=True)
 
 # --- ESA WorldCover 10 м через WMS Terrascope ---
@@ -37,17 +37,22 @@ DEM_ZOOM = 10                       # ~73 м/пиксель на 61.5° с. ш.
 
 # --- OpenStreetMap через Overpass API ---
 OVERPASS_MIRRORS = [
-    "https://overpass.openstreetmap.fr/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.openstreetmap.fr/api/interpreter",
 ]
 OSM_TILE_DEG = 0.25
 OSM_TILE_MIN_DEG = 0.0078125  # при обрезке тайл делится на 4 (до ~0.9x0.4 км) — только густые города
 OSM_TILE_LIMIT = 5000         # выше старого 1500: меньше молчаливых обрезаний
 OSM_MAX_FEATURES = 3000       # только для отображения на карте
-OSM_CACHE_VERSION = 7         # тайлы с уровнем деления (d0..d5), склеенный результат в родителе
+OSM_CACHE_VERSION = 9         # + landuse=residential (way, жилые зоны), уровень деления (d0..d5)
+OSM_SETTLEMENT_LANDUSE = ("residential", "commercial", "industrial", "construction", "retail")
+
+# --- Жилые зоны (застройка): не поисковая область ---
+SETTLEMENT_WC_FRAC = 0.15     # доля класса 50 WorldCover в клетке -> застройка (допущение)
+SETTLEMENT_DILATE_CELLS = 1   # расширение маски застройки на 1 клетку (допущение)
 OSM_MIRROR_FAILS = 3          # ошибок подряд, после которых зеркало ставится на паузу
 OSM_MIRROR_COOLDOWN_S = 120.0  # упавшее зеркало не трогаем столько секунд
 
@@ -56,9 +61,11 @@ TILE_CONCURRENCY = 3      # одновременно качаемых тайло
 OSM_CONCURRENCY = 6       # одновременно запросов к Overpass
 REQUEST_TIMEOUT = 15.0    # таймаут одной попытки скачать тайл, с
 OVERLAY_TIMEOUT = 30.0    # таймаут запроса оверлея WMS (PNG до 2048 px), с
-OSM_MIRROR_TIMEOUT = 15.0 # таймаут одного зеркала Overpass, с
+OSM_MIRROR_TIMEOUT = 60.0 # таймаут одного зеркала Overpass (ответ бывает 10–45 с), с
+OSM_QUERY_TIMEOUT_S = 50  # серверный лимит Overpass в запросе, с (меньше клиентского)
+OSM_QUERY_ATTEMPTS = 3    # попыток на зеркало (повтор с другим хвостом запроса обходит кэш 504)
 LAYER_TIMEOUT = 40.0      # общий дедлайн на слой покрытия/рельефа, с
-OSM_TIMEOUT = 120.0       # общий дедлайн на запрос OSM, с
+OSM_TIMEOUT = 240.0       # общий дедлайн на запрос OSM, с
 USER_AGENT = "SuperKarta/0.1 (student prototype; contact: local)"
 
 # --- Кэш на диске ---
@@ -111,17 +118,21 @@ DEFAULT_RADIUS_KM = 15.0
 LARGE_RADIUS_KM = 60.0          # с этого радиуса шаг сетки не должен быть грубее
 LARGE_RADIUS_GRID = 1024
 
-# --- Расчёт дальности ухода ---
+# --- Расчёт POC (симуляция частиц) ---
 MIN_HOURS = 0.5
 MAX_HOURS = 48.0
 DEFAULT_HOURS = 24.0
-MAX_TEMPO = 1.5
 DEFAULT_TZ_OFFSET_H = 3.0       # Коми/Москва (UTC+3); дата-время без пояса трактуется в нём
 MAX_REACH_GRID = 1024
+MIN_PARTICLES = 500
+MAX_PARTICLES = 20000
+DEFAULT_PARTICLES = 6000
+EDGE_MASS_EXPAND = 0.005        # доля частиц на краю квадрата -> авто-расширение радиуса
 
 ATTRIBUTION = (
     "Покрытие: © ESA WorldCover 2021 (CC-BY 4.0) / WMS Terrascope · "
     "Рельеф: Mapzen Terrain Tiles (ArcticDEM, SRTM/GMTED2010 USGS, ETOPO1 NOAA) · "
     "Объекты: © OpenStreetMap contributors (ODbL) · "
+    "Погода: Open-Meteo.com (CC-BY 4.0) · "
     "Подложка: © OpenStreetMap, © OpenTopoMap (CC-BY-SA)"
 )

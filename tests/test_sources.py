@@ -30,6 +30,7 @@ class FakeResp:
 def _isolated_osm(monkeypatch, tmp_path):
     sources._mirror_down_until.clear()
     sources._mirror_failures.clear()
+    sources._good_mirrors.clear()
     monkeypatch.setattr(config, "CACHE_DIR", tmp_path)
     for sub in ("osm",):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
@@ -40,11 +41,13 @@ def _isolated_osm(monkeypatch, tmp_path):
     yield
     sources._mirror_down_until.clear()
     sources._mirror_failures.clear()
+    sources._good_mirrors.clear()
 
 
 def test_osm_html_200_is_error_and_mirrors_paused(monkeypatch):
     calls = []
     monkeypatch.setattr(config, "OSM_MIRROR_FAILS", 2)
+    monkeypatch.setattr(config, "OSM_QUERY_ATTEMPTS", 1)
 
     async def fake_get(url, params=None, retries=0, sem=None, timeout=None):
         calls.append(url)
@@ -71,6 +74,7 @@ def test_osm_504_fallback_cooldown_and_truncated(monkeypatch):
     calls = []
     monkeypatch.setattr(config, "OSM_TILE_LIMIT", 2)
     monkeypatch.setattr(config, "OSM_MIRROR_FAILS", 1)
+    monkeypatch.setattr(config, "OSM_QUERY_ATTEMPTS", 1)
     monkeypatch.setattr(config, "OSM_TILE_MIN_DEG", config.OSM_TILE_DEG)  # без деления тайла
     monkeypatch.setattr(config, "OSM_MIRROR_COOLDOWN_S", 60.0)
 
@@ -163,6 +167,24 @@ def test_osm_raw_keeps_completed_tiles_on_deadline(monkeypatch):
     assert timed_out is True
 
 
+def test_osm_504_retries_same_mirror_with_changed_query(monkeypatch):
+    seen = []
+    monkeypatch.setattr(config, "OSM_QUERY_ATTEMPTS", 2)
+
+    async def fake_get(url, params=None, retries=0, sem=None, timeout=None):
+        seen.append(params["data"])
+        if len(seen) == 1:
+            return FakeResp(None, ctype="text/html", content=b"<html>504</html>", bad_json=True)
+        return FakeResp({"elements": [{"type": "node", "id": 1}]})
+
+    monkeypatch.setattr(sources, "_get", fake_get)
+    data = asyncio.run(sources.osm_tile(49, 202))
+    assert len(data["elements"]) == 1
+    assert len(seen) == 2 and seen[0] != seen[1]
+    assert seen[1].startswith(seen[0]) and seen[1].endswith("\n")
+    assert sources._good_mirrors[0] == config.OVERPASS_MIRRORS[0]
+
+
 def test_mirror_cooldown_expires(monkeypatch):
     mirror = config.OVERPASS_MIRRORS[0]
     monkeypatch.setattr(config, "OSM_MIRROR_FAILS", 2)
@@ -179,6 +201,25 @@ def test_mirror_cooldown_expires(monkeypatch):
     assert sources._mirror_available(mirror)
     assert mirror not in sources._mirror_down_until
     assert mirror not in sources._mirror_failures
+
+
+def test_overpass_query_includes_settlement_landuse_and_geojson_skips_it():
+    q = sources._overpass_query(61.0, 50.0, 62.0, 51.0)
+    assert 'way["landuse"~' in q
+    assert "residential" in q
+    # relation[...] с out geom на доступных зеркалах даёт 504/таймаут — не шлём
+    assert 'relation["landuse"' not in q
+    elements = [
+        {"type": "way", "tags": {"landuse": "residential"}, "geometry": [
+            {"lat": 61.6, "lon": 50.7}, {"lat": 61.7, "lon": 50.8}, {"lat": 61.8, "lon": 50.7},
+        ]},
+        {"type": "way", "tags": {"highway": "path"}, "geometry": [
+            {"lat": 61.6, "lon": 50.7}, {"lat": 61.7, "lon": 50.9},
+        ]},
+    ]
+    geojson, counts = sources.osm_to_geojson(elements, 10, bbox=(61.0, 50.0, 62.0, 51.0))
+    assert counts == {"дорога": 1}
+    assert len(geojson["features"]) == 1
 
 
 def test_osm_to_geojson_skips_broken_and_crops():

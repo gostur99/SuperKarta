@@ -23,10 +23,15 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 import config
+import fatigue
 import grid
 import movement
-import reach
+import profile as profile_mod
+import simulate
 import sources
+import sun
+import terrain
+import weather as weather_mod
 
 KEY_RE = re.compile(r"^[0-9a-f]{16}$")
 _calc_lock = asyncio.Lock()  # один тяжёлый расчёт за раз: не копим память и CPU
@@ -84,8 +89,9 @@ def health() -> dict:
             "landcover": "ESA WorldCover 10m 2021 via WMS Terrascope",
             "dem": f"Terrarium (Mapzen/AWS), zoom {config.DEM_ZOOM}",
             "osm": "Overpass API (" + ", ".join(config.OVERPASS_MIRRORS) + ")",
+            "weather": "Open-Meteo forecast/archive (free, non-commercial)",
         },
-        "cache": {sub: count(sub) for sub in ("landcover", "dem", "osm", "overlays", "grids")},
+        "cache": {sub: count(sub) for sub in ("landcover", "dem", "osm", "overlays", "grids", "weather")},
     }
 
 
@@ -462,7 +468,7 @@ async def _ensure_landcover_overlay(lat: float, lon: float, radius_km: float, n:
 
 @app.post("/api/landcover")
 async def landcover_overlay(req: LandcoverOverlayRequest) -> dict:
-    """Оверлей WorldCover на произвольный радиус (синхронизация карты с /api/reach)."""
+    """Оверлей WorldCover на произвольный радиус (синхронизация карты с /api/simulate)."""
     try:
         res = await _ensure_landcover_overlay(req.lat, req.lon, req.radius_km, req.n)
     except Exception as exc:
@@ -509,7 +515,29 @@ async def osm_layer(req: AnalyzeRequest) -> dict:
     }
 
 
-class ReachRequest(BaseModel):
+class ProfileRequest(BaseModel):
+    age: float = Field(default=40.0, ge=10, le=100)
+    sex: Literal["m", "f"] = "m"
+    mass_kg: float = Field(default=75.0, ge=25, le=250)
+    height_m: float = Field(default=1.75, ge=1.0, le=2.5)
+    activity_rating: float = Field(default=5.0, ge=0, le=10)
+    pack_kg: float = Field(default=5.0, ge=0, le=80)
+    health: Literal["none", "heart", "lungs", "chronic", "frailty", "mobility"] = "none"
+    weather_protection: bool = False
+
+
+class ManualWeatherRequest(BaseModel):
+    temp_c: float = Field(default=10.0, ge=-60, le=50)
+    wind_kmh: float = Field(default=0.0, ge=0, le=200)
+    precip_mm_h: float = Field(default=0.0, ge=0, le=200)
+    snowfall_cm_h: float = Field(default=0.0, ge=0, le=100)
+    snow_depth_m: float = Field(default=0.0, ge=0, le=5)
+    humidity_pct: float = Field(default=60.0, ge=0, le=100)
+    cloud_pct: float = Field(default=50.0, ge=0, le=100)
+    apparent_c: float | None = None
+
+
+class SimulateRequest(BaseModel):
     lat: float = Field(ge=-85, le=85)
     lon: float = Field(ge=-180, le=180)
     t_hours: float = Field(default=config.DEFAULT_HOURS, ge=config.MIN_HOURS, le=config.MAX_HOURS)
@@ -518,17 +546,20 @@ class ReachRequest(BaseModel):
     mode: Literal["day_only", "round_the_clock"] = "day_only"
     start_datetime: str | None = None
     tz_offset_h: float = Field(default=config.DEFAULT_TZ_OFFSET_H, ge=-14, le=14)
-    tempo: float = Field(default=1.0, ge=0.25, le=config.MAX_TEMPO)
-    schedule: Literal["default", "none"] = "default"
-    daily_budget_h: list[float] | None = None
-    calibration_min_kmh: float = Field(default=movement.CALIBRATION_MIN_KMH, gt=0.05, le=20.0)
+    n_particles: int = Field(default=config.DEFAULT_PARTICLES, ge=config.MIN_PARTICLES, le=config.MAX_PARTICLES)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+    dt_h: float = Field(default=1.0 / 12.0, ge=1.0 / 60.0, le=1.0)
+    weather_mode: Literal["auto", "manual", "neutral"] = "auto"
+    weather: ManualWeatherRequest | None = None
+    profile: ProfileRequest = Field(default_factory=ProfileRequest)
+    behavior_weights: list[float] | None = None
     auto_expand: bool = True
-    profile_step_h: float = Field(default=0.5, gt=0.0, le=12.0)
-    steep_slope_threshold: float = Field(default=0.5, gt=0.0, le=5.0)
+    sigma_cells: float = Field(default=1.0, ge=0.0, le=5.0)
+    snapshot_hours: list[float] | None = None
 
 
-async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
-    """Слои для расчёта дальности: из кэша grids/ или загрузка WorldCover + DEM."""
+async def _sim_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
+    """Слои для симуляции: из кэша grids/ или загрузка WorldCover + DEM."""
     radius_m = radius_km * 1000.0
     step = 2.0 * radius_m / n
     bbox = grid.bbox_from_center(lat, lon, radius_km)
@@ -623,28 +654,71 @@ async def _reach_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
     }
 
 
-def _reach_png_data_url(res: dict, horizon_h: float) -> str:
-    rgba = reach.overlay_rgba(res, horizon_h)
+def _poc_png_data_url(poc: np.ndarray, *, fill: bool = True) -> str:
+    rgba = simulate.overlay_rgba(poc, fill=fill)
     buf = io.BytesIO()
-    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", optimize=True)
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-@app.post("/api/reach")
-async def reach_api(req: ReachRequest) -> dict:
-    """Расчёт дальности ухода от одной точки на календарном горизонте T."""
+def _settlement_mask(g: dict, n: int, osm_settlement: np.ndarray | None) -> np.ndarray:
+    """Маска жилых зон: OSM landuse=residential/... + класс 50 WorldCover (с расширением)."""
+    mask = (
+        np.zeros((n, n), dtype=bool)
+        if osm_settlement is None
+        else np.asarray(osm_settlement, dtype=bool).copy()
+    )
+    frac, ids = g.get("fractions"), g.get("class_ids")
+    if frac is not None and ids is not None:
+        id_list = [int(x) for x in ids]
+        if 50 in id_list:
+            k = id_list.index(50)
+            mask |= np.asarray(frac[k], dtype=np.float32) >= config.SETTLEMENT_WC_FRAC
+    return terrain.dilate_mask(mask, config.SETTLEMENT_DILATE_CELLS)
+
+
+@app.post("/api/simulate")
+async def simulate_api(req: SimulateRequest) -> dict:
+    """Вероятностная карта местонахождения (POC) — симуляция частиц на горизонте T."""
     started = time.perf_counter()
     try:
-        start_dt = reach.parse_start_datetime(req.start_datetime, req.tz_offset_h)
+        start_dt = sun.parse_start_datetime(req.start_datetime, req.tz_offset_h)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if req.daily_budget_h is not None and req.schedule != "none":
-        if not req.daily_budget_h or any((b < 0 or b > 24) for b in req.daily_budget_h):
-            raise HTTPException(status_code=422, detail="daily_budget_h: нужны часы в диапазоне 0…24")
+    try:
+        prof = profile_mod.Profile(
+            age=req.profile.age, sex=req.profile.sex, mass_kg=req.profile.mass_kg,
+            height_m=req.profile.height_m, activity_rating=req.profile.activity_rating,
+            pack_kg=req.profile.pack_kg, health=req.profile.health,
+            weather_protection=req.profile.weather_protection,
+        ).validate()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    behavior_weights = None
+    if req.behavior_weights is not None:
+        bw = [float(x) for x in req.behavior_weights]
+        if (
+            len(bw) != len(simulate.BEHAVIOR_NAMES)
+            or any(x < 0 or not math.isfinite(x) for x in bw)
+            or sum(bw) <= 0
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"behavior_weights: нужно {len(simulate.BEHAVIOR_NAMES)} неотрицательных чисел с суммой > 0",
+            )
+        behavior_weights = bw
+    if req.snapshot_hours is not None:
+        if any((not math.isfinite(x)) or x < 0 or x > req.t_hours for x in req.snapshot_hours):
+            raise HTTPException(status_code=422, detail="snapshot_hours: значения должны быть в диапазоне 0…t_hours")
 
-    budgets = None if req.schedule == "none" else (
-        tuple(float(x) for x in req.daily_budget_h) if req.daily_budget_h else movement.SCHEDULE_BUDGETS_H
+    manual = None
+    if req.weather_mode == "manual":
+        manual = weather_mod.manual_from_dict(req.weather.model_dump() if req.weather is not None else {})
+    weather = await weather_mod.load_weather(
+        req.lat, req.lon, start_dt, req.t_hours,
+        mode=req.weather_mode, manual=manual,
     )
+
     radius = float(req.radius_km)
     n = int(req.n)
     critical: list[str] = []
@@ -652,21 +726,22 @@ async def reach_api(req: ReachRequest) -> dict:
     final: dict | None = None
     final_res = None
     final_osm = None
-    final_expert = None
     final_osm_info = {"elements": 0, "tiles": 0, "failed": 0, "truncated": 0, "timed_out": False}
     expanded_from = None
+    start_in_settlement = False
+    day_only = req.mode == "day_only"
 
     async with _calc_lock:
         for _attempt in range(12):
             # С R≥60 км шаг не грубее ~117 м: принудительно n=1024.
             n = max(n, config.LARGE_RADIUS_GRID) if radius >= config.LARGE_RADIUS_KM else n
-            g = await _reach_grid(req.lat, req.lon, radius, n)
+            g = await _sim_grid(req.lat, req.lon, radius, n)
             radius_m = radius * 1000.0
             bbox = g["bbox"]
             local_crit: list[str] = []
 
             if g["fractions"] is not None and g["class_ids"] is not None:
-                c_day, _known, expert_day = await asyncio.to_thread(
+                c_day, _known, _expert = await asyncio.to_thread(
                     movement.cover_costs, g["fractions"], g["class_ids"], False
                 )
                 c_night = None
@@ -674,11 +749,17 @@ async def reach_api(req: ReachRequest) -> dict:
                     c_night, _kn2, _ex2 = await asyncio.to_thread(
                         movement.cover_costs, g["fractions"], g["class_ids"], True
                     )
+                eta = await asyncio.to_thread(movement.cover_eta, g["fractions"], g["class_ids"])
             else:
                 c_day = np.full((n, n), movement.UNKNOWN_COVER_C_DAY, dtype=np.float32)
-                c_night = np.full((n, n), movement.UNKNOWN_COVER_C_NIGHT, dtype=np.float32) if req.mode == "round_the_clock" else None
-                expert_day = np.ones((n, n), dtype=np.float32)
-                local_crit.append("Покров WorldCover недоступен: скорость принята по неизвестному покрову (экспертное допущение).")
+                c_night = (
+                    np.full((n, n), movement.UNKNOWN_COVER_C_NIGHT, dtype=np.float32)
+                    if req.mode == "round_the_clock" else None
+                )
+                eta = np.full((n, n), movement.UNKNOWN_COVER_ETA, dtype=np.float32)
+                local_crit.append(
+                    "Покров WorldCover недоступен: скорость и энергозатраты приняты по неизвестному покрову (допущение)."
+                )
 
             elevation = g["elevation"]
             if elevation is None:
@@ -709,33 +790,39 @@ async def reach_api(req: ReachRequest) -> dict:
                     f"OSM: {truncated} тайлов обрезаны лимитом {config.OSM_TILE_LIMIT} объектов — возможны пропуски."
                 )
             osm = await asyncio.to_thread(
-                reach.rasterize_osm, elements, req.lat, req.lon, radius_m, g["step_m"], n
+                terrain.rasterize_osm, elements, req.lat, req.lon, radius_m, g["step_m"], n
             )
             ww, wn = g.get("water_wide"), g.get("water_narrow")
             water_wide = None if ww is None else (ww >= config.WATER_WIDE_FRAC)
             water_narrow = None if wn is None else (wn >= config.WATER_NARROW_FRAC)
-
-            res = await asyncio.to_thread(
-                reach.compute_reach,
+            settlement = _settlement_mask(g, n, osm.get("settlement"))
+            ter = await asyncio.to_thread(
+                terrain.prepare_terrain,
                 elevation, c_day, c_night,
                 osm["road_dir"], osm["river"], osm["ford"], osm["bridge"],
-                lat0=req.lat, lon0=req.lon, radius_km=radius, horizon_h=req.t_hours,
-                mode=req.mode, tempo=req.tempo, budgets=budgets,
-                start_datetime=start_dt, steep_slope=req.steep_slope_threshold,
-                calibration_min_kmh=req.calibration_min_kmh,
-                profile_step_h=req.profile_step_h,
-                water_wide=water_wide, water_narrow=water_narrow,
+                eta=eta, water_wide=water_wide, water_narrow=water_narrow,
+                radius_m=radius_m, start_cell=(n // 2, n // 2),
+                settlement=settlement,
             )
-            touched = reach.edge_reached(res["reach_at_T"])
+            res = await asyncio.to_thread(
+                simulate.simulate_poc,
+                ter, lat0=req.lat, lon0=req.lon, radius_km=radius, horizon_h=req.t_hours,
+                profile=prof, weather=weather, start_dt=start_dt, day_only=day_only,
+                n_particles=req.n_particles, seed=req.seed, dt_h=req.dt_h,
+                behavior_weights=behavior_weights, snapshot_hours=req.snapshot_hours,
+                sigma_cells=req.sigma_cells,
+            )
+            edge_mass = float(res["metrics"]["edge_mass"])
+            touched = edge_mass > config.EDGE_MASS_EXPAND
             runs.append({
                 "radius_km": radius, "edge_reached": touched,
-                "R_max_km": res["metrics"]["R_max_km"],
-                "grid": n,
+                "edge_mass": round(edge_mass, 5),
+                "r90_km": res["metrics"]["r90_km"], "grid": n,
                 "seconds": round(time.perf_counter() - started, 2),
             })
             final, final_res = g, res
             final_osm = osm
-            final_expert = expert_day
+            start_in_settlement = bool(ter.get("start_in_settlement"))
             final_osm_info = {
                 "elements": len(elements), "tiles": tiles, "failed": failed,
                 "truncated": truncated, "timed_out": timed_out,
@@ -773,76 +860,66 @@ async def reach_api(req: ReachRequest) -> dict:
             except Exception:
                 surface = None
     bbox = final["bbox"]
-    elements = final_osm_info["elements"]
-    tiles = final_osm_info["tiles"]
-    failed = final_osm_info["failed"]
-    truncated = final_osm_info["truncated"]
-    timed_out = final_osm_info["timed_out"]
     osm = final_osm
-    expert_day = final_expert
     metrics = dict(final_res["metrics"])
-    flags = dict(final_res["flags"])
-    flags["below_calibration_share"] = (
-        round(flags["below_calibration_cells"] / max(metrics["reachable_cells"], 1), 4)
-    )
-    reach_mask = final_res["reach_at_T"]
-    flags["expert_cover_share_reached"] = round(float(expert_day[reach_mask].mean()), 3) if reach_mask.any() else None
-    flags["steep_slope_threshold"] = req.steep_slope_threshold
-    if final_res["reach_at_T"].sum() == 1:
-        critical.append("Достижима только стартовая клетка: движение невозможно при заданных параметрах.")
+
+    if runs[-1]["edge_reached"]:
+        critical.append(
+            f"Край области (R={radius:g} км) достигнут частицами при T={req.t_hours:g} ч — за границей квадрата тоже могли двигаться; "
+            f"увеличьте радиус (лимит {config.MAX_RADIUS_KM:g} км) или уменьшите T."
+        )
+    if metrics["r99_km"] < 1e-6:
+        if metrics.get("settlement_mass", 0.0) > 0.999:
+            critical.append(
+                "Все частицы вошли в жилые зоны и исключены из POC — уменьшите T или проверьте маску застройки."
+            )
+        else:
+            critical.append("Частицы не удалились от точки старта при заданных параметрах.")
 
     assumptions: list[str] = []
     if expanded_from is not None:
         assumptions.append(
-            f"Область автоматически расширена с {expanded_from:g} до {radius:g} км: край квадрата достижим при T={req.t_hours:g} ч."
+            f"Область автоматически расширена с {expanded_from:g} до {radius:g} км: доля частиц на краю квадрата "
+            f"превысила {config.EDGE_MASS_EXPAND:.1%} при T={req.t_hours:g} ч."
         )
     if start_dt is None:
         assumptions.append("Дата/время старта не заданы — освещённость и ночь не учитываются (условный сценарий).")
     elif req.mode == "day_only":
-        assumptions.append("Режим «только днём»: ночью движения нет, ожидание рассвета в текущей клетке (допущение).")
-    if req.mode == "round_the_clock":
-        assumptions.append("Режим «круглосуточно»: ночные коэффициенты C — экспертные допущения, отдельный ночной множитель не применяется.")
-    if budgets is None:
-        assumptions.append("Расписание усталости отключено (schedule=none) — сценарий чувствительности, не основной режим.")
+        assumptions.append("Режим «только днём»: ночью движения нет, отдых/сон на месте (R восстанавливается, G тратится).")
     else:
+        assumptions.append("Режим «круглосуточно»: ночью используются ночные коэффициенты C (экспертные допущения).")
+    assumptions.append(f"Погода: {weather.note or weather.source}.")
+    if start_in_settlement:
         assumptions.append(
-            "Ходовые часы по суткам с момента пропажи: " + ", ".join(f"{b:g}" for b in budgets)
-            + " ч; последнее значение повторяется (экспертное допущение, не данные ПСР)."
+            "Точка старта в застройке: связная застройка вокруг старта разрешена (частицы могут выйти), "
+            "другие жилые зоны поглощают частицы."
         )
-    assumptions.extend([
-        f"Темп k={req.tempo:g} — ручная оценка оператора (автоматических возрастных коэффициентов нет).",
-        "Скорость: Тоблер (1993) по уклону; покров: de Gruchy et al. (2017) приближённо перенесён на WorldCover; "
-        "классы без измерений (лес/тайга, снег, вода, пашня, мхи) — экспертные допущения.",
-        "Вода: широкая (WorldCover, русло шире ~50–80 м, доля в клетке ≥ "
-        f"{config.WATER_WIDE_FRAC:g}) — непроходима, кроме моста/брода OSM; узкая (ручьи) — проходима "
-        "с высоким C; дорога/тропа даёт pavement только на ребре вдоль линии OSM; мост — настил, "
-        "брод дешевле воды (допущения).",
-        "Погода и сезон не учтены (снег/лёд — только классом покрова WorldCover).",
-        "Коэффициенты не откалиброваны на случаях Коми/России; публичной пообъектной базы нет.",
-        f"Скорость ниже {req.calibration_min_kmh:g} км/ч только помечается флагом; глобального минимума скорости нет.",
-        "Область — модельная достижимость, не вероятность; форма на 16-связной сетке (8 соседей + ходы конём) ближе к кругу, но остаётся дискретной.",
-    ])
-
-    if reach.edge_reached(final_res["reach_at_T"]):
-        critical.append(
-            f"Край области (R={radius:g} км) достигнут при T={req.t_hours:g} ч — за границей квадрата тоже могли двигаться; "
-            f"увеличьте радиус (лимит {config.MAX_RADIUS_KM:g} км) или уменьшите T."
-        )
-    active_h = sum(b - a for a, b in final_res["allowed_intervals_h"])
-    model_max_km = 6.0 * req.tempo * active_h
-    if budgets is None and model_max_km > radius * math.sqrt(2.0) * 1.02:
-        critical.append(
-            f"schedule=none: верхняя оценка пути {model_max_km:.0f} км больше диагонали квадрата "
-            f"({radius * math.sqrt(2.0):.0f} км) — результат является нижней оценкой, реальное удаление может быть больше."
-        )
+    assumptions.extend(profile_mod.ASSUMPTIONS)
+    assumptions.extend(fatigue.ASSUMPTIONS)
+    assumptions.extend(weather_mod.ASSUMPTIONS)
+    assumptions.extend(simulate.ASSUMPTIONS)
 
     extent = [[bbox[0], bbox[1]], [bbox[2], bbox[3]]]
-    overlay_url = _reach_png_data_url(final_res, req.t_hours)
-    overlay_payload = {"data_url": overlay_url, "extent": extent}
+    overlay_payload = {
+        "data_url": _poc_png_data_url(final_res["poc"]),
+        "contour_data_url": _poc_png_data_url(final_res["poc"], fill=False),
+        "extent": extent,
+    }
     if surface is not None:
         overlay_payload["surface_url"] = surface["overlay_url"]
         overlay_payload["surface_extent"] = surface["extent"]
         overlay_payload["surface"] = surface.get("overlay")
+    snapshots = [
+        {
+            "t_h": item["t_h"],
+            "data_url": _poc_png_data_url(poc),
+            "contour_data_url": _poc_png_data_url(poc, fill=False),
+        }
+        for item, poc in zip(final_res["by_time"], final_res["snapshot_pocs"])
+    ]
+    prof_info = prof.to_dict()
+    prof_info["vo2max_ml_kg_min"] = round(profile_mod.vo2max_ml_kg_min(prof), 2)
+    prof_info["p_lim_base_w"] = round(profile_mod.sustainable_power_w(prof), 1)
     return {
         "status": "ok",
         "seconds": round(time.perf_counter() - started, 2),
@@ -850,35 +927,43 @@ async def reach_api(req: ReachRequest) -> dict:
             "lat": req.lat, "lon": req.lon, "t_hours": req.t_hours,
             "radius_km": radius, "requested_radius_km": req.radius_km, "grid": n,
             "step_m": round(2.0 * radius * 1000.0 / n, 2),
-            "mode": req.mode, "tempo": req.tempo, "schedule": req.schedule,
-            "budgets_h": None if budgets is None else list(budgets),
-            "start_datetime": None if start_dt is None else start_dt.isoformat(),
-            "calibration_min_kmh": req.calibration_min_kmh,
-            "steep_slope_threshold": req.steep_slope_threshold,
-            "profile_step_h": req.profile_step_h,
+            "mode": req.mode, "start_datetime": None if start_dt is None else start_dt.isoformat(),
+            "n_particles": req.n_particles, "seed": req.seed,
+            "dt_h": round(final_res["dt_h"], 5), "steps": final_res["steps"],
+            "weather_mode": req.weather_mode, "weather_source": weather.source,
         },
         "runs": runs,
         "expanded": expanded_from is not None,
         "metrics": metrics,
-        "flags": flags,
-        "warnings": {"critical": critical, "assumptions": assumptions},
+        "by_time": final_res["by_time"],
+        "weather": weather.summary(),
+        "profile": prof_info,
+        "warnings": {
+            "critical": critical,
+            "assumptions": assumptions,
+            "start_in_settlement": start_in_settlement,
+        },
         "layers": final["layers"],
         "osm": {
-            "elements": elements, "tiles": tiles, "failed_tiles": failed,
-            "truncated_tiles": truncated, "timed_out": timed_out,
+            "elements": final_osm_info["elements"], "tiles": final_osm_info["tiles"],
+            "failed_tiles": final_osm_info["failed"], "truncated_tiles": final_osm_info["truncated"],
+            "timed_out": final_osm_info["timed_out"],
             "road_cells": osm["road_cells"], "river_cells": osm["river_cells"],
             "ford_cells": osm["ford_cells"], "bridge_cells": osm["bridge_cells"],
+            "settlement_cells": osm["settlement_cells"],
         },
         "grid": {
             "key": final["key"], "extent": extent,
-            "allowed_intervals_h": final_res["allowed_intervals_h"],
             "daylight_intervals_h": final_res["daylight_intervals_h"],
         },
         "overlay": overlay_payload,
+        "snapshots": snapshots,
         "model": {
             "cover_table": movement.table_summary(),
             "info": movement.MODEL_INFO,
-            "schedule_default_h": list(movement.SCHEDULE_BUDGETS_H),
+            "behavior_names": list(simulate.BEHAVIOR_NAMES),
+            "behavior_labels": simulate.BEHAVIOR_LABELS,
+            "behavior_weights": final_res["behavior_weights"],
         },
         "attribution": config.ATTRIBUTION,
     }

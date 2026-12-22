@@ -1,12 +1,12 @@
 "use strict";
 
 const ANALYZE_TIMEOUT_MS = 120000;
-const OSM_TIMEOUT_MS = 150000;
+const OSM_TIMEOUT_MS = 260000;
 const REACH_TIMEOUT_MS = 600000;
 
 const map = L.map("map", { center: [61.67, 50.82], zoom: 9, zoomControl: true });
-// Порядок слоёв: поверхности (WorldCover) -> достижимость -> линии OSM.
-for (const [name, z] of [["surfacePane", 410], ["reachPane", 420], ["osmPane", 430]]) {
+// Порядок слоёв: поверхности (WorldCover) -> линии OSM -> POC (POC поверх всего).
+for (const [name, z] of [["surfacePane", 410], ["osmPane", 420], ["reachPane", 430]]) {
   map.createPane(name).style.zIndex = String(z);
 }
 
@@ -38,10 +38,14 @@ const state = {
   osmSeq: 0,
   osmAbort: null, // фоновое обновление OSM при синхронизации радиуса
   syncSeq: 0,
-  reachLayers: [],
-  reachBusy: false,
-  reachSeq: 0,
-  reachAbort: null,
+  pocLayers: [],
+  pocLayer: null,
+  pocOverlay: null,
+  pocSnapshots: [],
+  pocSnapIndex: -1,
+  pocBusy: false,
+  pocSeq: 0,
+  pocAbort: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -59,7 +63,7 @@ function setPoint(lat, lon) {
   state.lon = lon;
   coordsEl.textContent = `Точка: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
   runBtn.disabled = state.busy;
-  el("runReach").disabled = state.reachBusy;
+  el("runPoc").disabled = state.pocBusy;
 
   if (state.marker) state.marker.setLatLng([lat, lon]);
   else state.marker = L.marker([lat, lon]).addTo(map);
@@ -79,11 +83,78 @@ el("radius").addEventListener("change", () => {
   state.circle.setRadius(Number(el("radius").value) * 1000);
 });
 
+function applySurfaceVisibility() {
+  if (!state.overlay) return;
+  const show = el("showSurface").checked;
+  if (show && !map.hasLayer(state.overlay)) state.overlay.addTo(map);
+  if (!show && map.hasLayer(state.overlay)) map.removeLayer(state.overlay);
+  state.overlay.setOpacity(Number(el("opacity").value) / 100);
+}
+
+function applyOsmVisibility() {
+  if (!state.osmFeatures) return;
+  const show = el("showOsm").checked;
+  if (show && !map.hasLayer(state.osmFeatures)) state.osmFeatures.addTo(map);
+  if (!show && map.hasLayer(state.osmFeatures)) map.removeLayer(state.osmFeatures);
+}
+
+function updatePocLegend() {
+  pocMapLegend.remove();
+  if (state.pocLayer && el("showPoc").checked) pocMapLegend.addTo(map);
+}
+
+function applyPocVisibility() {
+  if (!state.pocLayer) { updatePocLegend(); return; }
+  const show = el("showPoc").checked;
+  if (show && !map.hasLayer(state.pocLayer)) state.pocLayer.addTo(map);
+  if (!show && map.hasLayer(state.pocLayer)) map.removeLayer(state.pocLayer);
+  state.pocLayer.setOpacity(Number(el("pocOpacity").value) / 100);
+  updatePocLegend();
+}
+
+function pocImageUrl(src) {
+  if (!src) return "";
+  return el("pocContoursOnly").checked
+    ? (src.contour_data_url || src.data_url)
+    : src.data_url;
+}
+
+function updatePocImage() {
+  if (!state.pocLayer) return;
+  const snaps = state.pocSnapshots;
+  const snap = state.pocSnapIndex >= 0 && state.pocSnapIndex < snaps.length
+    ? snaps[state.pocSnapIndex]
+    : state.pocOverlay;
+  if (snap) state.pocLayer.setUrl(pocImageUrl(snap));
+}
+
 el("opacity").addEventListener("input", () => {
   const pct = Number(el("opacity").value);
   el("opacityVal").textContent = `${pct}%`;
   if (state.overlay) state.overlay.setOpacity(pct / 100);
 });
+el("pocOpacity").addEventListener("input", () => {
+  const pct = Number(el("pocOpacity").value);
+  el("pocOpacityVal").textContent = `${pct}%`;
+  if (state.pocLayer) state.pocLayer.setOpacity(pct / 100);
+});
+el("showSurface").addEventListener("change", applySurfaceVisibility);
+el("showOsm").addEventListener("change", applyOsmVisibility);
+el("showPoc").addEventListener("change", applyPocVisibility);
+el("pocContoursOnly").addEventListener("change", updatePocImage);
+
+const pocMapLegend = L.control({ position: "bottomright" });
+pocMapLegend.onAdd = () => {
+  const div = L.DomUtil.create("div", "poc-map-legend");
+  div.innerHTML = `
+    <div class="poc-legend-title">POC — вероятность</div>
+    <div><span class="lg-sw lg-50"></span>50 %</div>
+    <div><span class="lg-sw lg-90"></span>90 %</div>
+    <div><span class="lg-sw lg-99"></span>99 %</div>
+    <div><span class="lg-sw lg-radius"></span>радиус R</div>
+    <div class="small">жилые зоны не закрашены</div>`;
+  return div;
+};
 
 runBtn.addEventListener("click", runAnalysis);
 
@@ -111,7 +182,8 @@ function drawFeatures(geojson) {
       const name = f.properties.name ? ` — ${f.properties.name}` : "";
       layer.bindTooltip(f.properties.kind + name, { sticky: true });
     },
-  }).addTo(map);
+  });
+  if (el("showOsm").checked) state.osmFeatures.addTo(map);
 }
 
 function renderLegend(rows) {
@@ -194,7 +266,8 @@ function applySurfaceOverlay(url, extent, radiusKm) {
     opacity: Number(el("opacity").value) / 100,
     interactive: false,
     pane: "surfacePane",
-  }).addTo(map);
+  });
+  if (el("showSurface").checked) state.overlay.addTo(map);
   state.overlayRadiusKm = radiusKm;
   if (state.circle) state.circle.setRadius(radiusKm * 1000);
 }
@@ -271,9 +344,14 @@ async function syncOsmToRadius(lat, lon, radiusKm) {
   if (state.osmAbort === ctrl) state.osmAbort = null;
 }
 
-function clearReach() {
-  for (const layer of state.reachLayers) map.removeLayer(layer);
-  state.reachLayers = [];
+function clearPoc() {
+  for (const layer of state.pocLayers) map.removeLayer(layer);
+  state.pocLayers = [];
+  state.pocLayer = null;
+  state.pocOverlay = null;
+  state.pocSnapshots = [];
+  state.pocSnapIndex = -1;
+  pocMapLegend.remove();
   el("reachSummary").innerHTML = "";
   el("reachWarnings").innerHTML = "";
   el("reachAssumptionList").innerHTML = "";
@@ -281,92 +359,114 @@ function clearReach() {
   el("reachStatus").className = "status";
 }
 
-function renderReachChart(points) {
-  if (!points || points.length < 2) return "";
-  const w = 286, h = 96, pl = 30, pr = 8, pt = 8, pb = 20;
-  const tMax = points[points.length - 1].t_h || 1;
-  const rMax = Math.max(...points.map((p) => p.r_max_km), 0.1);
-  const x = (t) => pl + (w - pl - pr) * (t / tMax);
-  const y = (r) => pt + (h - pt - pb) * (1 - r / rMax);
-  const poly = points.map((p) => `${x(p.t_h).toFixed(1)},${y(p.r_max_km).toFixed(1)}`).join(" ");
-  const mid = points[Math.floor(points.length / 2)];
-  return `<svg class="reach-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="R(T')">
-    <line x1="${pl}" y1="${h - pb}" x2="${w - pr}" y2="${h - pb}" stroke="#cbd5e1"/>
-    <line x1="${pl}" y1="${pt}" x2="${pl}" y2="${h - pb}" stroke="#cbd5e1"/>
-    <polyline points="${poly}" fill="none" stroke="#0f766e" stroke-width="2"/>
-    <text x="${pl}" y="${h - 5}" font-size="9" fill="#64748b">${Math.round(mid.t_h)} ч</text>
-    <text x="${w - pr}" y="${h - 5}" font-size="9" fill="#64748b" text-anchor="end">${tMax.toFixed(1)} ч</text>
-    <text x="2" y="${pt + 8}" font-size="9" fill="#64748b">${rMax.toFixed(1)} км</text>
-    <text x="${w - pr}" y="${pt + 8}" font-size="9" fill="#64748b" text-anchor="end">R(T′)</text>
-  </svg>`;
+function setPocSnapshot(index) {
+  const snaps = state.pocSnapshots;
+  if (!snaps.length || !state.pocLayer) return;
+  const i = Math.max(0, Math.min(snaps.length - 1, index));
+  state.pocSnapIndex = i;
+  state.pocLayer.setUrl(pocImageUrl(snaps[i]));
+  const label = el("pocSnapLabel");
+  if (label) label.textContent = `${snaps[i].t_h} ч`;
 }
 
-function renderReach(data) {
-  clearReach();
+function renderPoc(data) {
+  clearPoc();
   const m = data.metrics;
-  const f = data.flags || {};
+  const p = data.params;
   const ext = data.overlay.extent;
-  const img = L.imageOverlay(data.overlay.data_url, ext, { opacity: 0.85, interactive: false, pane: "reachPane" }).addTo(map);
-  const circle = L.circle([data.params.lat, data.params.lon], {
-    radius: m.R_max_km * 1000, color: "#b91c1c", weight: 2, dashArray: "6 6", fill: false, pane: "reachPane",
-  }).addTo(map);
-  const far = L.circleMarker([m.far_point.lat, m.far_point.lon], {
-    radius: 5, color: "#7c3aed", fillColor: "#7c3aed", fillOpacity: 1, pane: "reachPane",
-  }).addTo(map).bindTooltip(`Макс. дальность ${m.R_max_km} км, прибытие ${m.far_point.arrival_h} ч`);
-  const path = L.polyline(m.path, { color: "#7c3aed", weight: 3, opacity: 0.9, pane: "reachPane" }).addTo(map);
-  state.reachLayers = [img, circle, far, path];
+  state.pocOverlay = data.overlay;
+  state.pocSnapshots = data.snapshots || [];
+  state.pocSnapIndex = state.pocSnapshots.length - 1;
+  const firstSrc = state.pocSnapIndex >= 0 ? state.pocSnapshots[state.pocSnapIndex] : data.overlay;
+  const img = L.imageOverlay(pocImageUrl(firstSrc), ext, {
+    opacity: Number(el("pocOpacity").value) / 100, interactive: false, pane: "reachPane",
+  });
+  state.pocLayer = img;
+  state.pocLayers = [img];
+  applyPocVisibility();
 
-  const dirs8 = m.R_by_direction["8"].map((d) => `<tr><td>${d.dir}</td><td>${d.r_km.toFixed(1)} км</td></tr>`).join("");
-  const dirs16 = (m.R_by_direction["16"] || []).map((d) => `<tr><td>${d.dir}</td><td>${d.r_km.toFixed(1)} км</td></tr>`).join("");
-  const flagNote = f.below_calibration_cells > 0
-    ? `<p class="small">Оранжевым: ${f.below_calibration_cells} клеток (${(f.below_calibration_share * 100).toFixed(1)}%) со скоростью ниже ${f.calibration_min_kmh} км/ч — флаг «вне диапазона калибровки», не запрет.</p>`
+  const snaps = state.pocSnapshots;
+  const snapCtl = snaps.length > 1
+    ? `<label class="opacity">Срез POC: <span id="pocSnapLabel">${snaps[snaps.length - 1].t_h} ч</span>
+         <input type="range" id="pocSnap" min="0" max="${snaps.length - 1}" value="${snaps.length - 1}" step="1">
+       </label>`
     : "";
+  const rows = (data.by_time || []).map((r) =>
+    `<tr><td>${r.t_h} ч</td><td>${r.r90_km}</td><td>${r.r99_km}</td><td>${r.area90_km2}</td><td>${r.mean_R}</td><td>${r.mean_G}</td></tr>`
+  ).join("");
+  const w = data.weather || {};
+  const prof = data.profile || {};
+  const labels = (data.model && data.model.behavior_labels) || {};
+  const behaviors = Object.entries(m.behaviors || {})
+    .map(([k, v]) => `${labels[k] || k} ${(v * 100).toFixed(1)}%`)
+    .join(" · ");
   el("reachSummary").innerHTML = `
     <div class="reach-nums">
-      <div><b>${m.R_max_km.toFixed(2)} км</b><span>R_max — максимальное удаление по прямой</span></div>
-      <div><b>${m.L_max_km.toFixed(2)} км</b><span>L_max — длина пути по предшественникам</span></div>
-      <div><b>${m.area_km2.toFixed(1)} км²</b><span>площадь достижимой области</span></div>
-      <div><b>${m.R_eff_km.toFixed(2)} км</b><span>R_eff = √(S/π), справочно</span></div>
+      <div><b>${m.r50_km.toFixed(2)} км</b><span>R50 — 50% частиц</span></div>
+      <div><b>${m.r90_km.toFixed(2)} км</b><span>R90 — 90% частиц</span></div>
+      <div><b>${m.r99_km.toFixed(2)} км</b><span>R99 — 99% частиц</span></div>
+      <div><b>${m.area90_km2.toFixed(1)} км²</b><span>площадь 90% POC</span></div>
+      <div><b>${m.mean_R.toFixed(2)}</b><span>средний запас R</span></div>
+      <div><b>${m.mean_G.toFixed(2)}</b><span>средний запас G</span></div>
     </div>
-    <div class="reach-path">Макс. точка: ${m.far_point.lat.toFixed(5)}, ${m.far_point.lon.toFixed(5)} · прибытие ${m.far_point.arrival_h} ч · клеток ${m.reachable_cells}</div>
-    <table class="reach-table"><tr><th>Направление</th><th>R(θ)</th></tr>${dirs8}</table>
-    <details><summary>16 румбов</summary><table class="reach-table"><tr><th>Направление</th><th>R(θ)</th></tr>${dirs16}</table></details>
-    ${renderReachChart(m.R_by_time)}
-    ${flagNote}
-    <p class="small">Цвет области: зелёный — прибытие раньше, синий — у предела T. Пунктир — круг R_max; фиолетовый — маршрут до самой удалённой клетки. R — полусторона квадрата расчёта (не физический предел); это модельная достижимость, не вероятность.</p>`;
+    <p class="small">Контуры POC: красный — 50% вероятности, оранжевый — 90%, голубой — 99% (тёмная обводка).
+      Частиц в сетке ${(m.particles_in_grid * 100).toFixed(1)}%, на краю ${(m.edge_mass * 100).toFixed(2)}%,
+      идут в момент T ${(m.moving_share_at_T * 100).toFixed(0)}%, R=0 у ${(m.R_zero_share * 100).toFixed(0)}%.
+      В жилые зоны вышло и исключено из POC: ${((m.settlement_mass || 0) * 100).toFixed(2)}%.</p>
+    ${snapCtl}
+    <table class="reach-table">
+      <tr><th>T′</th><th>R90, км</th><th>R99, км</th><th>90%, км²</th><th>R</th><th>G</th></tr>
+      ${rows}
+    </table>
+    <p class="small">Погода: ${w.source || "?"}${w.cached ? " (кэш)" : ""}, ${(w.temp_c || []).join("…")} °C,
+      ветер до ${w.wind_max_kmh ?? "?"} км/ч, осадки до ${w.precip_max_mm_h ?? "?"} мм/ч, снег до ${w.snow_depth_max_m ?? "?"} м.
+      ${w.note ? "(" + w.note + ")" : ""}</p>
+    <p class="small">Профиль: ${prof.age} лет, ${prof.sex === "f" ? "жен." : "муж."}, ${prof.mass_kg} кг, рост ${prof.height_m} м,
+      груз ${prof.pack_kg} кг, подготовка ${prof.activity_rating}/10, здоровье: ${prof.health};
+      VO2max ≈ ${prof.vo2max_ml_kg_min} мл/кг/мин, P_lim ≈ ${prof.p_lim_base_w} Вт.</p>
+    <p class="small">Поведение: ${behaviors}.</p>`;
+
+  const snap = el("pocSnap");
+  if (snap) snap.addEventListener("input", () => setPocSnapshot(Number(snap.value)));
 
   const crit = (data.warnings && data.warnings.critical) || [];
-  el("reachWarnings").innerHTML = crit.map((w) => `<div>⚠ ${w}</div>`).join("");
+  const startWarn = data.warnings && data.warnings.start_in_settlement
+    ? "<div>⚠ Точка старта в застройке: связная застройка вокруг старта разрешена, остальные жилые зоны исключаются из POC.</div>"
+    : "";
+  el("reachWarnings").innerHTML = startWarn + crit.map((x) => `<div>⚠ ${x}</div>`).join("");
   const assum = (data.warnings && data.warnings.assumptions) || [];
   const info = data.model && data.model.info ? data.model.info : {};
   el("reachAssumptionList").innerHTML = `
     <ul>${assum.map((a) => `<li>${a}</li>`).join("")}</ul>
-    <p class="small">Параметры: T=${data.params.t_hours} ч · R=${data.params.radius_km} км · сетка ${data.params.grid} (шаг ${data.params.step_m} м) · режим ${data.params.mode} · темп ${data.params.tempo}.</p>
+    <p class="small">Параметры: T=${p.t_hours} ч · R=${p.radius_km} км · сетка ${p.grid} (шаг ${p.step_m} м) ·
+      частиц ${p.n_particles} · seed ${p.seed} · шаг ${(p.dt_h * 60).toFixed(1)} мин (${p.steps}) · режим ${p.mode} ·
+      погода ${p.weather_source}.</p>
     <details><summary>Таблица коэффициентов покрова</summary>
       <table class="reach-table"><tr><th>Класс</th><th>День</th><th>Ночь</th></tr>
-      ${(data.model ? data.model.cover_table : []).map((r) => `<tr><td>${r.class_id === null ? "неизвестно" : r.class_id}</td><td>${r.c_day}</td><td>${r.c_night}</td></tr>`).join("")}
+      ${(data.model && data.model.cover_table ? data.model.cover_table : []).map((r) => `<tr><td>${r.class_id === null ? "неизвестно" : r.class_id}</td><td>${r.c_day}</td><td>${r.c_night}</td></tr>`).join("")}
       </table>
       <p class="small">${(info.cover && info.cover.checked) || ""}</p>
     </details>`;
   el("reachStatus").className = "status";
-  const runs = data.runs ? data.runs.length : 1;
-  el("reachStatus").textContent = `Дальность за ${data.seconds} с · R=${data.params.radius_km} км · сетка ${data.params.grid} (шаг ${data.params.step_m} м)${data.expanded ? ` · расширено, попыток ${runs}` : ""} · OSM объектов ${data.osm ? data.osm.elements : "?"}`;
+  el("reachStatus").textContent = `POC за ${data.seconds} с · R=${p.radius_km} км · сетка ${p.grid} (шаг ${p.step_m} м)${data.expanded ? ` · расширено, попыток ${data.runs.length}` : ""} · OSM объектов ${data.osm ? data.osm.elements : "?"}`;
+  setPocSnapshot(snaps.length - 1);
 }
 
-async function runReach() {
-  if (state.lat === null || state.reachBusy) return;
-  state.reachBusy = true;
-  const seq = ++state.reachSeq;
+async function runPoc() {
+  if (state.lat === null || state.pocBusy) return;
+  state.pocBusy = true;
+  const seq = ++state.pocSeq;
   cancelSync();
-  if (state.reachAbort) state.reachAbort.abort();
+  if (state.pocAbort) state.pocAbort.abort();
   const ctrl = new AbortController();
-  state.reachAbort = ctrl;
-  el("runReach").disabled = true;
+  state.pocAbort = ctrl;
+  el("runPoc").disabled = true;
   const rs = el("reachStatus");
-  rs.textContent = "Расчёт дальности: слои, OSM, Дейкстра…";
+  rs.textContent = "Расчёт POC: слои, OSM, погода, частицы…";
   rs.className = "status";
   const radiusKm = Number(el("radius").value);
   const n = radiusKm >= 60 ? 1024 : Number(el("gridsize").value);
+  const weatherMode = el("weatherMode").value;
   const body = {
     lat: state.lat,
     lon: state.lon,
@@ -376,13 +476,29 @@ async function runReach() {
     mode: el("reachMode").value,
     start_datetime: el("startDatetime").value || null,
     tz_offset_h: Number(el("tzOffset").value),
-    tempo: Number(el("tempo").value),
-    schedule: el("schedule").value,
+    n_particles: Number(el("nParticles").value),
+    weather_mode: weatherMode,
+    weather: weatherMode === "manual" ? {
+      temp_c: Number(el("wTemp").value),
+      wind_kmh: Number(el("wWind").value),
+      precip_mm_h: Number(el("wPrecip").value),
+      snow_depth_m: Number(el("wSnow").value),
+    } : null,
+    profile: {
+      age: Number(el("pAge").value),
+      sex: el("pSex").value,
+      mass_kg: Number(el("pMass").value),
+      height_m: Number(el("pHeight").value),
+      activity_rating: Number(el("pActivity").value),
+      pack_kg: Number(el("pPack").value),
+      health: el("pHealth").value,
+      weather_protection: el("pProtection").checked,
+    },
   };
   try {
-    const data = await postJson("/api/reach", body, ctrl.signal, REACH_TIMEOUT_MS);
-    if (seq !== state.reachSeq) return;
-    renderReach(data);
+    const data = await postJson("/api/simulate", body, ctrl.signal, REACH_TIMEOUT_MS);
+    if (seq !== state.pocSeq) return;
+    renderPoc(data);
     const finalR = data.params.radius_km;
     if (state.overlayRadiusKm === null || Math.abs(finalR - state.overlayRadiusKm) > 1e-6) {
       if (data.overlay.surface_url && data.overlay.surface_extent) {
@@ -393,17 +509,23 @@ async function runReach() {
       syncOsmToRadius(data.params.lat, data.params.lon, finalR);
     }
   } catch (err) {
-    if (seq !== state.reachSeq) return;
-    rs.textContent = `Ошибка расчёта дальности: ${describeError(err)}`;
+    if (seq !== state.pocSeq) return;
+    rs.textContent = `Ошибка расчёта POC: ${describeError(err)}`;
     rs.className = "status err";
   } finally {
-    if (state.reachAbort === ctrl) state.reachAbort = null;
-    state.reachBusy = false;
-    el("runReach").disabled = state.lat === null || state.busy;
+    if (state.pocAbort === ctrl) state.pocAbort = null;
+    state.pocBusy = false;
+    el("runPoc").disabled = state.lat === null || state.busy;
   }
 }
 
-el("runReach").addEventListener("click", runReach);
+el("runPoc").addEventListener("click", runPoc);
+
+el("weatherMode").addEventListener("change", () => {
+  const show = el("weatherMode").value === "manual" ? "" : "none";
+  el("manualWeather").style.display = show;
+  el("manualWeather2").style.display = show;
+});
 
 async function runAnalysis() {
   if (state.lat === null) return;
@@ -413,13 +535,13 @@ async function runAnalysis() {
   state.abort = ctrl;
   state.busy = true;
   runBtn.disabled = true;
-  el("runReach").disabled = true;
-  if (state.reachAbort) {
-    state.reachAbort.abort();
-    state.reachAbort = null;
+  el("runPoc").disabled = true;
+  if (state.pocAbort) {
+    state.pocAbort.abort();
+    state.pocAbort = null;
   }
-  state.reachSeq += 1;   // устаревший ответ /api/reach не должен рисоваться поверх нового клика
-  clearReach();
+  state.pocSeq += 1;   // устаревший ответ /api/simulate не должен рисоваться поверх нового клика
+  clearPoc();
   setStatus("Загрузка тайлов WorldCover и Terrarium…");
 
   const body = {
@@ -453,7 +575,7 @@ async function runAnalysis() {
     if (state.abort === ctrl) {
       state.busy = false;
       runBtn.disabled = state.lat === null;
-      el("runReach").disabled = state.reachBusy;
+      el("runPoc").disabled = state.pocBusy;
     }
   }
 }

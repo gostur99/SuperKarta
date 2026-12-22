@@ -26,6 +26,8 @@ _inflight: dict[str, asyncio.Task] = {}
 _mirror_down_until: dict[str, float] = {}
 # Зеркало -> число ошибок подряд (баним только после OSM_MIRROR_FAILS).
 _mirror_failures: dict[str, int] = {}
+# Живые зеркала в порядке последнего успеха (свежий успех — первым).
+_good_mirrors: list[str] = []
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -61,10 +63,12 @@ async def _get(url: str, params: dict | None = None, retries: int = 1, sem=None,
     """GET с ограничением параллельности, таймаутом и повторами."""
     last: Exception | None = None
     gate = sem or _sem_tiles
+    # Таймаут чтения отдельно от connect: зависший connect не должен съедать весь лимит.
+    tmo = None if timeout is None else httpx.Timeout(timeout, connect=min(5.0, float(timeout)))
     for attempt in range(retries + 1):
         try:
             async with gate:
-                resp = await _get_client().get(url, params=params, timeout=timeout)
+                resp = await _get_client().get(url, params=params, timeout=tmo)
             if resp.status_code == 200:
                 return resp
             last = RuntimeError(f"HTTP {resp.status_code} от {url.split('?')[0]}")
@@ -190,11 +194,13 @@ def _osm_cache_path(i: int, j: int, depth: int = 0) -> Path:
 
 def _overpass_query(lat0: float, lon0: float, lat1: float, lon1: float) -> str:
     bbox = f"{lat0:.4f},{lon0:.4f},{lat1:.4f},{lon1:.4f}"
+    landuse = "|".join(config.OSM_SETTLEMENT_LANDUSE)
     return (
-        "[out:json][timeout:60];"
+        f"[out:json][timeout:{config.OSM_QUERY_TIMEOUT_S}];"
         "("
         f'way["highway"]({bbox});'
         f'way["waterway"]({bbox});'
+        f'way["landuse"~"^{landuse}$"]({bbox});'
         f'node["ford"]({bbox});'
         ");"
         f"out geom {config.OSM_TILE_LIMIT};"
@@ -206,6 +212,8 @@ def _mirror_available(mirror: str) -> bool:
 
 
 def _mark_mirror_failed(mirror: str) -> None:
+    if mirror in _good_mirrors:
+        _good_mirrors.remove(mirror)
     fails = _mirror_failures.get(mirror, 0) + 1
     if fails >= config.OSM_MIRROR_FAILS:
         _mirror_down_until[mirror] = time.monotonic() + config.OSM_MIRROR_COOLDOWN_S
@@ -216,6 +224,9 @@ def _mark_mirror_failed(mirror: str) -> None:
 def _mark_mirror_ok(mirror: str) -> None:
     _mirror_down_until.pop(mirror, None)
     _mirror_failures.pop(mirror, None)
+    if mirror in _good_mirrors:
+        _good_mirrors.remove(mirror)
+    _good_mirrors.insert(0, mirror)
 
 
 def _validate_overpass(resp: httpx.Response) -> dict:
@@ -251,22 +262,36 @@ def _read_osm_cache(path: Path) -> dict | None:
 
 async def _query_mirrors(query: str) -> dict:
     """Запрос Overpass по очереди зеркал; упавшее зеркало — пауза после серии ошибок."""
-    mirrors = [m for m in config.OVERPASS_MIRRORS if _mirror_available(m)]
+    # Сначала зеркала с недавним успехом, затем остальные доступные.
+    preferred = [m for m in _good_mirrors if m in config.OVERPASS_MIRRORS and _mirror_available(m)]
+    rest = [m for m in config.OVERPASS_MIRRORS if m not in preferred and _mirror_available(m)]
+    mirrors = preferred + rest
     if not mirrors:
         raise RuntimeError("все зеркала Overpass временно на паузе после ошибок")
     last: Exception | None = None
+    attempts = max(1, int(config.OSM_QUERY_ATTEMPTS))
     for mirror in mirrors:
-        try:
-            resp = await _get(
-                mirror, {"data": query}, retries=0, sem=_sem_osm, timeout=config.OSM_MIRROR_TIMEOUT
-            )
-            data = _validate_overpass(resp)
-        except Exception as exc:
-            _mark_mirror_failed(mirror)
-            last = exc
-            continue
-        _mark_mirror_ok(mirror)
-        return data
+        for attempt in range(attempts):
+            # maps.mail.ru кэширует 504 на точный текст запроса: повтор с
+            # добавленным переводом строки меняет ключ и попадает на бэкенд.
+            q = query if attempt == 0 else query + "\n" * attempt
+            try:
+                resp = await _get(
+                    mirror, {"data": q}, retries=0, sem=_sem_osm, timeout=config.OSM_MIRROR_TIMEOUT
+                )
+                data = _validate_overpass(resp)
+            except httpx.RequestError as exc:  # сеть/таймаут — сразу к другому зеркалу
+                last = exc
+                break
+            except Exception as exc:
+                last = exc
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.4 * (attempt + 1))
+                    continue
+                break
+            _mark_mirror_ok(mirror)
+            return data
+        _mark_mirror_failed(mirror)
     raise RuntimeError(f"Overpass недоступен: {last}")
 
 
@@ -341,6 +366,9 @@ def osm_to_geojson(elements: list[dict], limit: int, bbox=None) -> tuple[dict, d
 
     for el in elements:
         tags = el.get("tags") or {}
+        # landuse-полигоны (жилые зоны) в слой линий не рисуем
+        if str(tags.get("landuse", "")) in config.OSM_SETTLEMENT_LANDUSE:
+            continue
         if el.get("type") == "node":
             kind = "брод"
             lat, lon = el.get("lat"), el.get("lon")

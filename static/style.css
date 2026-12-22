@@ -17,7 +17,11 @@ select { width: 100%; padding: 4px 6px; margin-top: 3px; border: 1px solid #cbd5
 
 .coords { font-family: Consolas, monospace; font-size: 12px; background: #f1f5f9; border-radius: 6px; padding: 8px; margin-bottom: 10px; }
 
-.opacity { display: block; font-size: 12px; color: #475569; margin-bottom: 10px; }
+.layer-controls { margin-bottom: 10px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; }
+.layer-checks { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 6px; font-size: 12px; color: #334155; }
+.layer-checks label, .check-line { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.check-line { font-size: 12px; color: #475569; margin-top: 2px; }
+.opacity { display: block; font-size: 12px; color: #475569; margin-bottom: 8px; }
 .opacity span { float: right; color: #1d2733; font-variant-numeric: tabular-nums; }
 .opacity input { width: 100%; margin: 4px 0 0; }
 
@@ -48,6 +52,21 @@ input[type="number"], input[type="datetime-local"] {
 .reach-path { font-family: Consolas, monospace; font-size: 11px; color: #475569; }
 #reachAssumptionList { margin-top: 6px; line-height: 1.45; }
 #reachAssumptionList ul { margin: 4px 0 0; padding-left: 16px; }
+
+.poc-legend { margin: 10px 0 4px; padding: 8px 10px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 12px; color: #1d2733; }
+.poc-legend-title { font-weight: 600; margin-bottom: 5px; }
+.lg-row { display: flex; align-items: center; gap: 7px; margin: 3px 0; }
+.lg-sw { display: inline-block; width: 16px; height: 14px; border-radius: 3px; flex: 0 0 auto; }
+.lg-50 { background: rgba(239, 68, 68, 0.78); border: 2px solid #7f1d1d; }
+.lg-90 { background: rgba(251, 191, 36, 0.60); border: 2px solid #92400e; }
+.lg-99 { background: rgba(96, 165, 250, 0.34); border: 2px solid #1e40af; }
+.lg-radius { background: transparent; border: 2px dashed #1f6feb; }
+.lg-settle { background: repeating-linear-gradient(45deg, #cbd5e1, #cbd5e1 3px, #f8fafc 3px, #f8fafc 6px); border: 1px dashed #64748b; }
+
+/* Легенда POC поверх карты (видна, когда панель прокручена) */
+.poc-map-legend { background: rgba(255, 255, 255, 0.94); border-radius: 8px; padding: 8px 10px; box-shadow: 0 3px 14px rgba(0, 0, 0, 0.22); font-size: 12px; color: #1d2733; line-height: 1.35; }
+.poc-map-legend .poc-legend-title { font-size: 12px; }
+.poc-map-legend .lg-sw { width: 14px; height: 12px; margin-right: 6px; vertical-align: -1px; }
 
 .status { margin: 10px 0; font-size: 12px; color: #475569; min-height: 16px; }
 .status.err { color: #b91c1c; }

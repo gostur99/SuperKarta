@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>СуперКарта — прототип</title>
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
-  <link rel="stylesheet" href="/static/style.css?v=5">
+  <link rel="stylesheet" href="/static/style.css?v=8">
 </head>
 <body>
   <div id="map"></div>
 
   <aside id="panel">
     <h1>СуперКарта</h1>
-    <p class="sub">Прототип: загрузка карты и типов поверхностей</p>
+    <p class="sub">Прототип: карта поверхностей и вероятностная карта (POC)</p>
 
     <div class="row">
       <label>R — полусторона квадрата, км
@@ -36,19 +36,30 @@
         </select>
       </label>
     </div>
-    <p class="small">Сетка для расчёта дальности: при R ≥ 60 км автоматически 1024 (шаг ≤ 234 м).</p>
+    <p class="small">Сетка для расчёта: при R ≥ 60 км автоматически 1024 (шаг ≤ 234 м).</p>
 
     <div class="coords" id="coords">Кликните по карте, чтобы выбрать точку</div>
-    <label class="opacity">Прозрачность слоя классов <span id="opacityVal">100%</span>
-      <input type="range" id="opacity" min="30" max="100" value="100">
-    </label>
+    <div class="layer-controls">
+      <div class="layer-checks">
+        <label><input type="checkbox" id="showSurface" checked> Классы</label>
+        <label><input type="checkbox" id="showOsm" checked> OSM</label>
+        <label><input type="checkbox" id="showPoc" checked> POC</label>
+      </div>
+      <label class="opacity">Прозрачность классов <span id="opacityVal">100%</span>
+        <input type="range" id="opacity" min="0" max="100" value="100">
+      </label>
+      <label class="opacity">Прозрачность POC <span id="pocOpacityVal">95%</span>
+        <input type="range" id="pocOpacity" min="0" max="100" value="95">
+      </label>
+      <label class="check-line"><input type="checkbox" id="pocContoursOnly" checked> POC только контуры (без заливки)</label>
+    </div>
     <button id="run" disabled>Анализировать</button>
     <div id="status" class="status">Готово к работе</div>
 
     <div id="warnings"></div>
 
     <section id="reachBox">
-      <h2>Дальность ухода</h2>
+      <h2>Вероятностная карта (POC)</h2>
       <div class="row">
         <label>Время T, ч
           <input id="tHours" type="number" min="0.5" max="48" step="0.5" value="24">
@@ -69,18 +80,91 @@
         </label>
       </div>
       <div class="row">
-        <label>Темп (оценка оператора)
-          <input id="tempo" type="number" min="0.25" max="1.5" step="0.05" value="1">
+        <label>Погода
+          <select id="weatherMode">
+            <option value="auto" selected>авто (Open-Meteo)</option>
+            <option value="manual">вручную</option>
+            <option value="neutral">нейтральная</option>
+          </select>
         </label>
-        <label>Ходовые часы
-          <select id="schedule">
-            <option value="default" selected>по расписанию</option>
-            <option value="none">без усталости</option>
+        <label>Частиц
+          <select id="nParticles">
+            <option value="3000">3000</option>
+            <option value="6000" selected>6000</option>
+            <option value="10000">10000</option>
           </select>
         </label>
       </div>
-      <p class="small">T ≤ 48 ч, R ≤ 120 км, темп 0.25–1.5. Пустая дата — освещённость и ночь не учитываются. Автоматических возрастных коэффициентов нет.</p>
-      <button id="runReach" class="secondary" disabled>Рассчитать дальность</button>
+      <div id="manualWeather" class="row" style="display:none">
+        <label>Температура, °C
+          <input id="wTemp" type="number" step="1" value="10">
+        </label>
+        <label>Ветер, км/ч
+          <input id="wWind" type="number" min="0" step="1" value="0">
+        </label>
+      </div>
+      <div id="manualWeather2" class="row" style="display:none">
+        <label>Осадки, мм/ч
+          <input id="wPrecip" type="number" min="0" step="0.1" value="0">
+        </label>
+        <label>Снег, м
+          <input id="wSnow" type="number" min="0" step="0.05" value="0">
+        </label>
+      </div>
+      <details id="profileDetails">
+        <summary>Профиль потерявшегося</summary>
+        <div class="row">
+          <label>Возраст
+            <input id="pAge" type="number" min="10" max="100" step="1" value="40">
+          </label>
+          <label>Пол
+            <select id="pSex">
+              <option value="m" selected>мужской</option>
+              <option value="f">женский</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label>Масса, кг
+            <input id="pMass" type="number" min="25" max="250" step="1" value="75">
+          </label>
+          <label>Рост, м
+            <input id="pHeight" type="number" min="1" max="2.5" step="0.01" value="1.75">
+          </label>
+        </div>
+        <div class="row">
+          <label>Подготовка (PAR 0–10)
+            <input id="pActivity" type="number" min="0" max="10" step="1" value="5">
+          </label>
+          <label>Груз, кг
+            <input id="pPack" type="number" min="0" max="80" step="1" value="5">
+          </label>
+        </div>
+        <div class="row">
+          <label>Здоровье
+            <select id="pHealth">
+              <option value="none" selected>без ограничений</option>
+              <option value="heart">сердце/сосуды</option>
+              <option value="lungs">лёгкие</option>
+              <option value="chronic">хроническое</option>
+              <option value="frailty">слабость/пожилой</option>
+              <option value="mobility">подвижность</option>
+            </select>
+          </label>
+        </div>
+        <label class="small"><input id="pProtection" type="checkbox"> защита от непогоды (допущение)</label>
+      </details>
+      <p class="small">T ≤ 48 ч, R ≤ 120 км. Пустая дата — освещённость и ночь не учитываются. Погода одна на весь радиус; вода не моделируется.</p>
+      <button id="runPoc" class="secondary" disabled>Рассчитать POC</button>
+      <div id="pocLegend" class="poc-legend">
+        <div class="poc-legend-title">Легенда POC</div>
+        <div class="lg-row"><span class="lg-sw lg-50"></span><span><b>50 %</b> — ядро района поиска (красный)</span></div>
+        <div class="lg-row"><span class="lg-sw lg-90"></span><span><b>90 %</b> — основной район (оранжевый)</span></div>
+        <div class="lg-row"><span class="lg-sw lg-99"></span><span><b>99 %</b> — внешний контур (голубой)</span></div>
+        <div class="lg-row"><span class="lg-sw lg-radius"></span><span>радиус расчёта R (синий пунктир)</span></div>
+        <div class="lg-row"><span class="lg-sw lg-settle"></span><span>жилые зоны исключены из POC (кроме старта в застройке)</span></div>
+        <div class="small">Прозрачность классов и POC независимы; по умолчанию POC показывается только контурами, чтобы не закрывать карту.</div>
+      </div>
       <div id="reachStatus" class="status"></div>
       <div id="reachWarnings"></div>
       <div id="reachSummary"></div>
@@ -100,6 +184,6 @@
   </aside>
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
