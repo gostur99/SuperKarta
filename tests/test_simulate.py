@@ -31,12 +31,18 @@ def _flat_terrain(n=64, radius_km=20.0, *, c=1.0, eta=1.0, z=None, wide=None, na
 
 def _run(ter, *, hours=6.0, lat=61.67, lon=50.82, radius_km=20.0, n_particles=1200,
          seed=7, day_only=True, start_dt=None, weights=None, prof=None, w=None,
-         snapshots=None, heading=None):
+         snapshots=None, heading=None, sigma=None, decision_h=None):
+    kwargs = {}
+    if sigma is not None:
+        kwargs["sigma_cells"] = sigma
+    if decision_h is not None:
+        kwargs["decision_interval_h"] = decision_h
     return simulate.simulate_poc(
         ter, lat0=lat, lon0=lon, radius_km=radius_km, horizon_h=hours,
         profile=prof or profile.Profile(), weather=w or weather.neutral_series(hours),
         start_dt=start_dt, day_only=day_only, n_particles=n_particles, seed=seed,
         behavior_weights=weights, snapshot_hours=snapshots, initial_heading=heading,
+        **kwargs,
     )
 
 
@@ -72,6 +78,16 @@ def test_flat_poc_normalizes_and_contours_ordered():
     assert m["area90_eff_km"] == pytest.approx((m["area90_km2"] / np.pi) ** 0.5, rel=1e-3)
 
 
+def test_larger_sigma_widens_poc():
+    ter = _flat_terrain(n=96, radius_km=20.0)
+    east = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    sharp = _run(ter, hours=2.0, n_particles=800, weights=east, heading=0.0, sigma=0.5)
+    smooth = _run(ter, hours=2.0, n_particles=800, weights=east, heading=0.0, sigma=3.0)
+    assert smooth["metrics"]["area90_km2"] > sharp["metrics"]["area90_km2"]
+    assert smooth["metrics"]["area99_km2"] > sharp["metrics"]["area99_km2"]
+    assert float(smooth["poc"].sum()) == pytest.approx(1.0, abs=1e-4)
+
+
 def test_reproducible_seed_and_different_seed():
     ter = _flat_terrain()
     a = _run(ter, seed=42, n_particles=500, hours=4.0)
@@ -91,7 +107,7 @@ def test_wide_water_is_barrier_bridge_opens_it():
     blocked = _flat_terrain(n=n, wide=wide)
     # все частицы идут строго на восток
     east = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
-    res_b = _run(blocked, hours=3.0, n_particles=600, weights=east, heading=0.0)
+    res_b = _run(blocked, hours=3.0, n_particles=600, weights=east, heading=0.0, sigma=0.0)
     # цель: клетки восточнее полосы воды недостижимы
     east_cols = np.arange(n // 2 + 5, n)
     assert float(res_b["poc"][:, east_cols].sum()) == pytest.approx(0.0, abs=1e-6)
@@ -114,7 +130,7 @@ def test_narrow_water_slows_but_does_not_block():
     # узкая вода проходима: часть частиц успевает восточнее полосы
     assert float(slowed["poc"][:, n // 2 + 5:].sum()) > 0.0
     # широкая вода — барьер: восточнее полосы (за пределами сглаживания) массы нет
-    blocked = _run(_flat_terrain(n=n, wide=wide), hours=2.0, n_particles=400, weights=east, heading=0.0)
+    blocked = _run(_flat_terrain(n=n, wide=wide), hours=2.0, n_particles=400, weights=east, heading=0.0, sigma=0.0)
     assert float(blocked["poc"][:, n // 2 + 5:].sum()) == pytest.approx(0.0, abs=1e-9)
     assert float(blocked["poc"].sum()) == pytest.approx(1.0, abs=1e-4)
 
@@ -241,7 +257,15 @@ def test_settlement_absorbs_particles_outside_start():
     assert m["settlement_mass"] > 0.5
     # поглощённые частицы не попадают в POC, включая клетки застройки
     assert float(res["poc"][:, n // 2 + 8:].sum()) == pytest.approx(0.0, abs=1e-9)
-    assert float(res["poc"].sum()) == pytest.approx(1.0 - m["settlement_mass"], abs=1e-4)
+    # единый учёт массы: POC + застройка + стартовая застройка + вне сетки = 1
+    total = (
+        m["poc_mass"] + m["settlement_mass"]
+        + m["start_settlement_mass"] + m["outside_grid_mass"]
+    )
+    assert total == pytest.approx(1.0, abs=1e-4)
+    assert m["poc_mass"] == pytest.approx(float(res["poc_raw"].sum()), abs=1e-5)
+    # после маски застройки карта не перенормируется
+    assert m["poc_map_mass"] <= m["poc_mass"] + 1e-6
     assert 0.0 <= m["particles_in_grid"] <= 1.0
 
 
@@ -257,11 +281,27 @@ def test_start_in_settlement_allows_exit_but_other_settlement_absorbs():
     assert ter["absorb"][:, n // 2 + 10:].all()
     stay = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
     res_stay = _run(ter, hours=0.5, radius_km=radius_km, n_particles=200, weights=stay)
-    assert res_stay["metrics"]["settlement_mass"] == 0.0
-    assert float(res_stay["poc"].sum()) == pytest.approx(1.0, abs=1e-4)
+    ms = res_stay["metrics"]
+    assert ms["settlement_mass"] == 0.0
+    # стартовая застройка разрешена для выхода, но её клетки исключены из POC
+    assert ms["start_settlement_mass"] == pytest.approx(1.0, abs=1e-4)
+    assert float(res_stay["poc"].sum()) == pytest.approx(0.0, abs=1e-9)
+    assert all(float(p.sum()) == pytest.approx(0.0, abs=1e-9) for p in res_stay["snapshot_pocs"])
+    # из связной застройки вокруг старта частицы успевают выйти, POC остаётся вне застройки
     east = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
-    res_go = _run(ter, hours=4.0, radius_km=radius_km, n_particles=300, weights=east, heading=0.0)
-    assert res_go["metrics"]["settlement_mass"] > 0.5
+    res_go = _run(ter, hours=0.5, radius_km=radius_km, n_particles=300, weights=east, heading=0.0)
+    mg = res_go["metrics"]
+    assert mg["settlement_mass"] == 0.0
+    assert mg["start_settlement_mass"] < 0.2
+    assert float(res_go["poc"][settle].sum()) == pytest.approx(0.0, abs=1e-9)
+    assert float(res_go["poc"].sum()) > 0.5
+    total = (
+        mg["poc_mass"] + mg["settlement_mass"]
+        + mg["start_settlement_mass"] + mg["outside_grid_mass"]
+    )
+    assert total == pytest.approx(1.0, abs=1e-4)
+    assert mg["poc_mass"] == pytest.approx(float(res_go["poc_raw"].sum()), abs=1e-5)
+    assert float(res_go["poc"].sum()) <= mg["poc_mass"] + 1e-6
 
 
 def test_rasterize_osm_landuse_polygon_to_settlement_mask():
@@ -284,6 +324,130 @@ def test_rasterize_osm_landuse_polygon_to_settlement_mask():
     assert osm["settlement_cells"] > 0
     assert bool(osm["settlement"][n // 2, n // 2]) is True
     assert osm["road_cells"] == 0
+
+
+def test_hiker_default_prior_and_decision_interval():
+    ter = _flat_terrain()
+    res = _run(ter, hours=1.0, n_particles=300)
+    assert res["behavior_weights"] == pytest.approx([0.055, 0.377, 0.559, 0.003, 0.006, 0.0, 0.0])
+    assert res["decision_interval_h"] == pytest.approx(3.0)
+    # срезы и финал используют одни и те же бакеты массы
+    for row in res["by_time"]:
+        total = row["poc_mass"] + row["settlement_mass"] + row["start_settlement_mass"] + row["outside_grid_mass"]
+        assert total == pytest.approx(1.0, abs=1e-4)
+        assert "edge_mass" in row and "R_zero_share" in row and "mean_awake_h" in row
+    m = res["metrics"]
+    total = m["poc_mass"] + m["settlement_mass"] + m["start_settlement_mass"] + m["outside_grid_mass"]
+    assert total == pytest.approx(1.0, abs=1e-4)
+
+
+def test_contour_flat_moves_and_steep_slope_stays():
+    n = 64
+    flat = _flat_terrain(n=n, radius_km=20.0)
+    ct = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    moved = _run(flat, hours=1.0, n_particles=300, weights=ct, heading=0.0, sigma=0.0)
+    assert moved["metrics"]["r90_km"] > 0.5
+    # крутой склон под 22.5° к курсу: все три передние клетки дают |Δвысота| > порога
+    radius_m = 20.0 * 1000.0
+    step = 2.0 * radius_m / n
+    rows = np.arange(n, dtype=np.float32)[:, None]
+    cols = np.arange(n, dtype=np.float32)[None, :]
+    xc = (cols + 0.5) * step - radius_m
+    yc = radius_m - (rows + 0.5) * step
+    ang = np.deg2rad(22.5)
+    z = ((40.0 / step) * (np.cos(ang) * xc + np.sin(ang) * yc)).astype(np.float32)
+    steep = _flat_terrain(n=n, radius_km=20.0, z=z)
+    stayed = _run(steep, hours=1.0, n_particles=300, weights=ct, heading=0.0, sigma=0.0)
+    assert stayed["metrics"]["r99_km"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_backtrack_without_history_stays():
+    ter = _flat_terrain(n=64, radius_km=20.0)
+    bt = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    res = _run(ter, hours=1.0, n_particles=300, weights=bt, heading=0.0, sigma=0.0)
+    assert res["metrics"]["r99_km"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_mass_buckets_with_snapshots_and_settlement():
+    n = 96
+    settle = np.zeros((n, n), bool)
+    settle[:, n // 2 + 8:] = True
+    ter = _flat_terrain(n=n, radius_km=20.0, settlement=settle)
+    east = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    res = _run(ter, hours=3.0, n_particles=300, weights=east, heading=0.0, snapshots=[1.0, 2.0, 3.0])
+    for row in res["by_time"]:
+        total = row["poc_mass"] + row["settlement_mass"] + row["start_settlement_mass"] + row["outside_grid_mass"]
+        assert total == pytest.approx(1.0, abs=1e-4)
+        assert 0.0 <= row["mean_R"] <= 1.0 and 0.0 <= row["mean_G"] <= 1.0
+    assert all(float(p[settle].sum()) == pytest.approx(0.0, abs=1e-9) for p in res["snapshot_pocs"])
+
+
+def test_decision_interval_resamples_behavior(monkeypatch):
+    ter = _flat_terrain(n=64, radius_km=20.0)
+    mix = [0.2, 0.2, 0.4, 0.1, 0.05, 0.05, 0.0]
+    no_resample = _run(ter, hours=4.0, n_particles=400, weights=mix, decision_h=0.0)
+    far_resample = _run(ter, hours=4.0, n_particles=400, weights=mix, decision_h=100.0)
+    assert np.array_equal(no_resample["poc"], far_resample["poc"])
+    every_hour = _run(ter, hours=4.0, n_particles=400, weights=mix, decision_h=1.0)
+    assert not np.array_equal(no_resample["poc"], every_hour["poc"])
+    assert every_hour["decision_interval_h"] == pytest.approx(1.0)
+    assert set(every_hour["metrics"]["behaviors"]).issubset(simulate.BEHAVIOR_NAMES)
+
+    # после перевыбора доли поведения соответствуют PMF, а не стартовому срезу
+    calls = {"n": 0}
+
+    def fake_sample(rng, n, weights):
+        calls["n"] += 1
+        first = simulate.DIRECTION if calls["n"] == 1 else simulate.STAY
+        return np.full(n, first, dtype=np.int8)
+
+    monkeypatch.setattr(simulate, "_sample_behaviors", fake_sample)
+    switched = _run(ter, hours=3.0, n_particles=300, weights=[1, 0, 0, 0, 0, 0, 0],
+                    heading=0.0, decision_h=1.0)
+    assert calls["n"] >= 2
+    assert switched["metrics"]["behaviors"] == {"stay": 1.0}
+
+
+def test_backtrack_follows_own_trail(monkeypatch):
+    ter = _flat_terrain(n=64, radius_km=20.0)
+    calls = {"n": 0}
+
+    def fake_sample(rng, n, weights):
+        calls["n"] += 1
+        first = simulate.DIRECTION if calls["n"] == 1 else simulate.BACKTRACK
+        return np.full(n, first, dtype=np.int8)
+
+    monkeypatch.setattr(simulate, "_sample_behaviors", fake_sample)
+    res = _run(ter, hours=3.0, n_particles=200, weights=[0, 0.5, 0, 0, 0, 0.5, 0],
+               heading=0.0, sigma=0.0, decision_h=0.5)
+    assert calls["n"] >= 2
+    # 0.5 ч шли на восток, затем возвращались по своему следу, а не к центру
+    assert res["metrics"]["r99_km"] < 0.25
+    assert res["metrics"]["behaviors"] == {"backtrack": 1.0}
+
+
+def test_blocked_particle_resamples_instead_of_random_turn(monkeypatch):
+    n = 96
+    wide = np.zeros((n, n), bool)
+    wide[:, n // 2 + 2:n // 2 + 5] = True
+    ter = _flat_terrain(n=n, radius_km=20.0, wide=wide)
+    calls = {"n": 0}
+
+    def fake_sample(rng, n_particles, weights):
+        calls["n"] += 1
+        first = simulate.DIRECTION if calls["n"] == 1 else simulate.STAY
+        return np.full(n_particles, first, dtype=np.int8)
+
+    monkeypatch.setattr(simulate, "_sample_behaviors", fake_sample)
+    east = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    res = _run(ter, hours=3.0, n_particles=200, weights=east, heading=0.0,
+               sigma=0.0, decision_h=0.0)
+    assert calls["n"] >= 2
+    # после столкновения с барьером частицы остановились у воды, а не развернулись назад
+    assert res["metrics"]["behaviors"] == {"stay": 1.0}
+    assert 0.5 < res["metrics"]["r50_km"] <= res["metrics"]["r99_km"] < 3.0
+    assert float(res["poc"][:, n // 2 + 5:].sum()) == pytest.approx(0.0, abs=1e-6)
+    assert res["metrics"]["poc_mass"] == pytest.approx(1.0, abs=1e-4)
 
 
 def test_invalid_params_and_snapshot_selection():

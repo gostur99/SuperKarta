@@ -46,6 +46,16 @@ const state = {
   pocBusy: false,
   pocSeq: 0,
   pocAbort: null,
+  user: null,
+  settings: {},
+  activeParams: {},
+  presets: [],
+  paramSchema: null,
+  historyRuns: [],
+  historyTimer: null,
+  loadedRequest: null,
+  currentRunId: null,
+  sourceRunId: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -74,6 +84,9 @@ function setPoint(lat, lon) {
 }
 
 map.on("click", (e) => {
+  state.sourceRunId = null;
+  state.currentRunId = null;
+  renderHistory();
   setPoint(e.latlng.lat, e.latlng.lng);
   runAnalysis();
 });
@@ -152,7 +165,7 @@ pocMapLegend.onAdd = () => {
     <div><span class="lg-sw lg-90"></span>90 %</div>
     <div><span class="lg-sw lg-99"></span>99 %</div>
     <div><span class="lg-sw lg-radius"></span>радиус R</div>
-    <div class="small">жилые зоны не закрашены</div>`;
+    <div class="small">жилые зоны исключены из POC</div>`;
   return div;
 };
 
@@ -256,6 +269,482 @@ async function postJson(url, body, signal, timeoutMs) {
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function esc(value) {
+  return String(value === null || value === undefined ? "" : value).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+
+async function apiJson(url, options = {}) {
+  const opts = { credentials: "same-origin", ...options };
+  if (opts.body !== undefined && opts.body !== null) {
+    opts.headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (typeof opts.body !== "string") opts.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(url, opts);
+  const text = await resp.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) {}
+  if (!resp.ok) {
+    let detail = data && data.detail !== undefined ? data.detail : text.slice(0, 200);
+    if (typeof detail !== "string") detail = JSON.stringify(detail);
+    throw new Error(`HTTP ${resp.status}: ${detail}`);
+  }
+  return data;
+}
+
+const apiGet = (url) => apiJson(url);
+const apiSend = (url, method, body) => apiJson(url, { method, body });
+
+const SETTING_IDS = [
+  "radius", "gridsize", "showSurface", "showOsm", "showPoc", "opacity", "pocOpacity",
+  "pocContoursOnly", "tHours", "reachMode", "startDatetime", "tzOffset", "weatherMode",
+  "nParticles", "pocSigma", "decisionInterval", "wTemp", "wWind", "wPrecip", "wSnow", "pAge", "pSex", "pMass", "pHeight",
+  "pActivity", "pPack", "pHealth", "pProtection",
+];
+
+function collectSettings() {
+  const out = {};
+  for (const id of SETTING_IDS) {
+    const node = el(id);
+    if (!node) continue;
+    out[id] = node.type === "checkbox" ? node.checked : node.value;
+  }
+  return out;
+}
+
+function setSelectValue(select, value) {
+  const text = String(value);
+  if (!Array.from(select.options).some((o) => o.value === text)) {
+    select.add(new Option(text, text));
+  }
+  select.value = text;
+}
+
+function applySettings(settings) {
+  if (!settings || typeof settings !== "object") return;
+  for (const id of SETTING_IDS) {
+    if (!Object.prototype.hasOwnProperty.call(settings, id)) continue;
+    const node = el(id);
+    if (!node) continue;
+    if (node.type === "checkbox") node.checked = Boolean(settings[id]);
+    else if (node.tagName === "SELECT") setSelectValue(node, settings[id]);
+    else node.value = settings[id];
+    if (id === "opacity" || id === "pocOpacity") node.dispatchEvent(new Event("input"));
+    if (id === "weatherMode") node.dispatchEvent(new Event("change"));
+  }
+}
+
+function applyRequestToForm(req) {
+  if (!req || typeof req !== "object") return;
+  if (req.t_hours !== null && req.t_hours !== undefined) el("tHours").value = req.t_hours;
+  if (req.radius_km !== null && req.radius_km !== undefined) setSelectValue(el("radius"), req.radius_km);
+  if (req.n !== null && req.n !== undefined) setSelectValue(el("gridsize"), req.n);
+  if (req.mode) el("reachMode").value = req.mode;
+  el("startDatetime").value = req.start_datetime || "";
+  if (req.tz_offset_h !== null && req.tz_offset_h !== undefined) el("tzOffset").value = req.tz_offset_h;
+  if (req.weather_mode) {
+    setSelectValue(el("weatherMode"), req.weather_mode);
+    el("weatherMode").dispatchEvent(new Event("change"));
+  }
+  if (req.n_particles !== null && req.n_particles !== undefined) {
+    setSelectValue(el("nParticles"), req.n_particles);
+  }
+  if (req.sigma_cells !== null && req.sigma_cells !== undefined) {
+    el("pocSigma").value = req.sigma_cells;
+  }
+  if (req.decision_interval_h !== null && req.decision_interval_h !== undefined) {
+    el("decisionInterval").value = req.decision_interval_h;
+  }
+  const w = req.weather || {};
+  if (w.temp_c !== undefined) el("wTemp").value = w.temp_c;
+  if (w.wind_kmh !== undefined) el("wWind").value = w.wind_kmh;
+  if (w.precip_mm_h !== undefined) el("wPrecip").value = w.precip_mm_h;
+  if (w.snow_depth_m !== undefined) el("wSnow").value = w.snow_depth_m;
+  const p = req.profile || {};
+  if (p.age !== undefined) el("pAge").value = p.age;
+  if (p.sex) el("pSex").value = p.sex;
+  if (p.mass_kg !== undefined) el("pMass").value = p.mass_kg;
+  if (p.height_m !== undefined) el("pHeight").value = p.height_m;
+  if (p.activity_rating !== undefined) el("pActivity").value = p.activity_rating;
+  if (p.pack_kg !== undefined) el("pPack").value = p.pack_kg;
+  if (p.health) el("pHealth").value = p.health;
+  el("pProtection").checked = Boolean(p.weather_protection);
+}
+
+function setAuthStatus(text, err = false) {
+  const node = el("authStatus");
+  node.textContent = text || "";
+  node.className = "small" + (err ? " err" : "");
+}
+
+function setAccountStatus(text, err = false) {
+  const node = el("accountStatus");
+  node.textContent = text || "";
+  node.className = "small" + (err ? " err" : "");
+}
+
+function setCalibrationStatus(text, err = false) {
+  const node = el("calibrationStatus");
+  node.textContent = text || "";
+  node.className = "small" + (err ? " err" : "");
+}
+
+function setHistoryStatus(text, err = false) {
+  const node = el("historyStatus");
+  node.textContent = text || "";
+  node.className = "small" + (err ? " err" : "");
+}
+
+function populateCalibrationValues(overrides = null) {
+  const ov = overrides || state.activeParams || {};
+  for (const input of document.querySelectorAll(".cal-input")) {
+    const key = input.dataset.key;
+    input.value = Object.prototype.hasOwnProperty.call(ov, key) ? ov[key] : "";
+  }
+}
+
+function renderCalibrationGroups() {
+  const schema = state.paramSchema;
+  if (!schema) return;
+  const groupNames = {
+    energy: "Энергетика и профиль",
+    fatigue: "Усталость и погода",
+    movement: "Движение по местности",
+    behavior: "Поведение",
+  };
+  state.paramByKey = {};
+  el("calibrationGroups").innerHTML = (schema.groups || []).map((group, gi) => {
+    const rows = (group.params || []).map((p) => {
+      state.paramByKey[p.key] = p;
+      return `<div class="cal-param">
+        <label title="${esc(p.description)} Источник: ${esc(p.source)}">
+          ${esc(p.label)} <span class="cal-unit">(${esc(p.unit)})</span>
+          <input class="cal-input" type="number" data-key="${esc(p.key)}"
+            min="${p.min}" max="${p.max}" step="${p.step}" placeholder="${p.default}">
+        </label>
+      </div>`;
+    }).join("");
+    return `<details class="cal-group"${gi === 0 ? " open" : ""}>
+      <summary>${esc(groupNames[group.id] || group.id)} (${(group.params || []).length})</summary>
+      ${rows}
+    </details>`;
+  }).join("");
+  populateCalibrationValues();
+}
+
+function collectCalibrationOverrides() {
+  const out = {};
+  for (const input of document.querySelectorAll(".cal-input")) {
+    if (input.value.trim() === "") continue;
+    const key = input.dataset.key;
+    const spec = (state.paramByKey || {})[key];
+    const v = Number(input.value);
+    if (!Number.isFinite(v)) throw new Error(`Параметр ${key}: нужно число`);
+    if (spec && (v < spec.min || v > spec.max)) {
+      throw new Error(`${spec.label}: диапазон ${spec.min}…${spec.max} ${spec.unit}`);
+    }
+    if (spec && Math.abs(v - spec.default) <= 1e-12) continue;
+    out[key] = v;
+  }
+  return out;
+}
+
+function renderPresets() {
+  const select = el("presetSelect");
+  const prev = select.value;
+  const presets = state.presets || [];
+  if (!presets.length) {
+    select.innerHTML = `<option value="">— нет пресетов —</option>`;
+  } else {
+    select.innerHTML = presets.map((p) =>
+      `<option value="${p.id}">${esc(p.name)} (${Object.keys(p.overrides || {}).length})</option>`
+    ).join("");
+    if (presets.some((p) => String(p.id) === prev)) select.value = prev;
+  }
+  el("applyPresetBtn").disabled = !presets.length;
+  el("deletePresetBtn").disabled = !presets.length;
+}
+
+function renderHistory() {
+  const box = el("historyList");
+  if (!state.user) {
+    box.innerHTML = `<div class="history-empty">Войдите в личный кабинет, чтобы видеть сохранённые расчёты.</div>`;
+    return;
+  }
+  const runs = state.historyRuns || [];
+  if (!runs.length) {
+    box.innerHTML = `<div class="history-empty">Сохранённых расчётов пока нет.</div>`;
+    return;
+  }
+  box.innerHTML = runs.map((r) => {
+    const m = r.metrics || {};
+    const date = r.created_at ? new Date(r.created_at).toLocaleString("ru-RU") : "";
+    const coords = (r.lat !== null && r.lat !== undefined)
+      ? `${Number(r.lat).toFixed(4)}, ${Number(r.lon).toFixed(4)}` : "";
+    const active = r.id === state.currentRunId ? " active" : "";
+    return `<div class="history-item${active}" data-id="${esc(r.id)}">
+      <div class="history-title">${esc(r.title)}</div>
+      <div class="small history-meta">${esc(date)} · ${esc(coords)} · T=${esc(r.t_hours)} ч ·
+        R90=${Number(m.r90_km || 0).toFixed(2)} км · R99=${Number(m.r99_km || 0).toFixed(2)} км
+        ${r.algorithm_version ? ` · модель ${esc(r.algorithm_version)}` : ""}
+        ${r.notes ? `<br>Заметка: ${esc(r.notes)}` : ""}</div>
+      <div class="history-actions">
+        <button class="open-run" data-action="open" data-id="${esc(r.id)}">Открыть</button>
+        <button data-action="rename" data-id="${esc(r.id)}">Переименовать</button>
+        <button data-action="notes" data-id="${esc(r.id)}">Заметка</button>
+        <button class="danger" data-action="delete" data-id="${esc(r.id)}">Удалить</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function loadHistory() {
+  if (!state.user) { renderHistory(); return; }
+  try {
+    const search = el("historySearch").value.trim();
+    const data = await apiGet(`/api/runs?search=${encodeURIComponent(search)}&limit=100`);
+    state.historyRuns = data.runs || [];
+    renderHistory();
+    setHistoryStatus(state.historyRuns.length ? `Показано расчётов: ${state.historyRuns.length}` : "");
+  } catch (err) {
+    setHistoryStatus(`История: ${describeError(err)}`, true);
+  }
+}
+
+async function openRun(id) {
+  try {
+    setHistoryStatus("Загрузка сохранённого расчёта…");
+    const data = await apiGet(`/api/runs/${encodeURIComponent(id)}`);
+    const resp = data.response;
+    const req = data.request || {};
+    state.currentRunId = id;
+    state.sourceRunId = id;
+    state.loadedRequest = req;
+    applyRequestToForm(req);
+    setPoint(resp.params.lat, resp.params.lon);
+    map.setView([resp.params.lat, resp.params.lon], map.getZoom());
+    const finalR = Number(resp.params.radius_km || req.radius_km || 15);
+    if (state.circle) state.circle.setRadius(finalR * 1000);
+    if (state.osmFeatures) {
+      map.removeLayer(state.osmFeatures);
+      state.osmFeatures = null;
+    }
+    if (resp.overlay && resp.overlay.surface_url && resp.overlay.surface_extent) {
+      applySurfaceOverlay(resp.overlay.surface_url, resp.overlay.surface_extent, finalR);
+    } else {
+      if (state.overlay) map.removeLayer(state.overlay);
+      state.overlay = null;
+      state.overlayRadiusKm = null;
+    }
+    renderPoc(resp);
+    renderHistory();
+    el("rerunBtn").disabled = false;
+    const when = data.run && data.run.created_at
+      ? new Date(data.run.created_at).toLocaleString("ru-RU") : "";
+    setHistoryStatus(`Открыт сохранённый расчёт${when ? " от " + when : ""} · модель ${data.algorithm_version || "?"}`);
+  } catch (err) {
+    setHistoryStatus(`Не удалось открыть расчёт: ${describeError(err)}`, true);
+  }
+}
+
+async function refreshAccount(applyFormSettings) {
+  try {
+    const data = await apiGet("/api/auth/me");
+    handleAccount(data, applyFormSettings);
+  } catch (err) {
+    setAccountStatus(`Аккаунт: ${describeError(err)}`, true);
+  }
+}
+
+function handleAccount(data, applyFormSettings = true) {
+  const user = data && data.user ? data.user : null;
+  state.user = user;
+  if (!user) {
+    el("accountGuest").style.display = "";
+    el("accountUser").style.display = "none";
+    const hint = el("demoHint");
+    if (data && data.demo && data.demo.username) {
+      hint.textContent = `Стартовый аккаунт: логин ${data.demo.username}, пароль ${data.demo.password}`;
+      hint.style.display = "";
+    } else {
+      hint.style.display = "none";
+    }
+    el("accountName").textContent = "";
+    el("calibrationGuestHint").style.display = "";
+    setAccountStatus("");
+    state.settings = {};
+    state.activeParams = {};
+    state.presets = [];
+    state.currentRunId = null;
+    state.sourceRunId = null;
+    state.loadedRequest = null;
+    el("rerunBtn").disabled = true;
+    renderPresets();
+    populateCalibrationValues();
+    renderHistory();
+    setHistoryStatus("");
+    return;
+  }
+  el("accountGuest").style.display = "none";
+  el("accountUser").style.display = "";
+  el("accountName").textContent = user.username;
+  el("calibrationGuestHint").style.display = "none";
+  state.settings = data.settings || {};
+  if (applyFormSettings) applySettings(state.settings);
+  state.activeParams = data.active_params || {};
+  state.presets = data.presets || [];
+  renderPresets();
+  populateCalibrationValues();
+  loadHistory();
+}
+
+async function authAction(mode) {
+  const username = el("authUser").value.trim();
+  const password = el("authPass").value;
+  if (!username || !password) {
+    setAuthStatus("Укажите логин и пароль.", true);
+    return;
+  }
+  setAuthStatus(mode === "register" ? "Регистрация…" : "Вход…");
+  try {
+    const data = await apiSend(`/api/auth/${mode}`, "POST", { username, password });
+    el("authPass").value = "";
+    setAuthStatus("");
+    handleAccount(data, true);
+    setAccountStatus(`Вы вошли как ${data.user.username}.`);
+    setCalibrationStatus("");
+  } catch (err) {
+    setAuthStatus(describeError(err), true);
+  }
+}
+
+async function logout() {
+  try {
+    await apiSend("/api/auth/logout", "POST", {});
+  } catch (_) {}
+  await refreshAccount(false);
+  setAuthStatus("Вы вышли из аккаунта.");
+}
+
+async function saveSettings() {
+  if (!state.user) { setAuthStatus("Войдите, чтобы сохранить настройки.", true); return; }
+  try {
+    const data = await apiSend("/api/account/settings", "PUT", { settings: collectSettings() });
+    state.settings = data.settings || {};
+    setAccountStatus("Настройки формы сохранены для аккаунта.");
+  } catch (err) {
+    setAccountStatus(`Настройки: ${describeError(err)}`, true);
+  }
+}
+
+async function changePassword() {
+  if (!state.user) return;
+  try {
+    await apiSend("/api/auth/password", "POST", {
+      old_password: el("oldPass").value,
+      new_password: el("newPass").value,
+    });
+    el("oldPass").value = "";
+    el("newPass").value = "";
+    setAccountStatus("Пароль изменён, сессия обновлена.");
+  } catch (err) {
+    setAccountStatus(`Пароль: ${describeError(err)}`, true);
+  }
+}
+
+async function loadParamSchema() {
+  try {
+    state.paramSchema = await apiGet("/api/params/schema");
+    renderCalibrationGroups();
+  } catch (err) {
+    setCalibrationStatus(`Не удалось загрузить параметры: ${describeError(err)}`, true);
+  }
+}
+
+async function saveCalibration() {
+  if (!state.user) {
+    setCalibrationStatus("Войдите в личный кабинет, чтобы применить калибровку.", true);
+    return;
+  }
+  try {
+    const overrides = collectCalibrationOverrides();
+    const data = await apiSend("/api/account/calibration", "PUT", { overrides });
+    state.activeParams = data.overrides || {};
+    populateCalibrationValues();
+    setCalibrationStatus(
+      `Активно параметров: ${Object.keys(state.activeParams).length} · хэш ${data.params_hash}.`
+    );
+  } catch (err) {
+    setCalibrationStatus(describeError(err), true);
+  }
+}
+
+async function resetCalibration() {
+  if (!state.user) {
+    state.activeParams = {};
+    populateCalibrationValues();
+    setCalibrationStatus("Поля сброшены к значениям по умолчанию.");
+    return;
+  }
+  try {
+    const data = await apiSend("/api/account/calibration", "PUT", { overrides: {} });
+    state.activeParams = data.overrides || {};
+    populateCalibrationValues();
+    setCalibrationStatus("Калибровка сброшена к значениям по умолчанию.");
+  } catch (err) {
+    setCalibrationStatus(describeError(err), true);
+  }
+}
+
+async function savePreset() {
+  if (!state.user) {
+    setCalibrationStatus("Войдите в личный кабинет, чтобы сохранять пресеты.", true);
+    return;
+  }
+  try {
+    const name = el("presetName").value.trim();
+    if (!name) throw new Error("Укажите название пресета.");
+    const overrides = collectCalibrationOverrides();
+    const data = await apiSend("/api/calibration/presets", "POST", { name, overrides });
+    await refreshAccount(false);
+    const created = data.preset && data.preset.id;
+    if (created !== undefined) el("presetSelect").value = String(created);
+    setCalibrationStatus(`Пресет «${name}» сохранён.`);
+  } catch (err) {
+    setCalibrationStatus(describeError(err), true);
+  }
+}
+
+async function applyPreset() {
+  if (!state.user) { setCalibrationStatus("Войдите в личный кабинет.", true); return; }
+  const id = el("presetSelect").value;
+  if (!id) { setCalibrationStatus("Нет выбранного пресета.", true); return; }
+  try {
+    const data = await apiSend(`/api/calibration/presets/${encodeURIComponent(id)}/activate`, "POST", {});
+    state.activeParams = data.overrides || {};
+    populateCalibrationValues();
+    setCalibrationStatus(`Пресет активирован · хэш ${data.params_hash}.`);
+  } catch (err) {
+    setCalibrationStatus(describeError(err), true);
+  }
+}
+
+async function deletePreset() {
+  if (!state.user) return;
+  const id = el("presetSelect").value;
+  if (!id) return;
+  const preset = (state.presets || []).find((p) => String(p.id) === String(id));
+  if (!confirm(`Удалить пресет «${preset ? preset.name : id}»?`)) return;
+  try {
+    await apiSend(`/api/calibration/presets/${encodeURIComponent(id)}`, "DELETE");
+    await refreshAccount(false);
+    setCalibrationStatus("Пресет удалён.");
+  } catch (err) {
+    setCalibrationStatus(describeError(err), true);
   }
 }
 
@@ -409,10 +898,15 @@ function renderPoc(data) {
       <div><b>${m.mean_R.toFixed(2)}</b><span>средний запас R</span></div>
       <div><b>${m.mean_G.toFixed(2)}</b><span>средний запас G</span></div>
     </div>
-    <p class="small">Контуры POC: красный — 50% вероятности, оранжевый — 90%, голубой — 99% (тёмная обводка).
-      Частиц в сетке ${(m.particles_in_grid * 100).toFixed(1)}%, на краю ${(m.edge_mass * 100).toFixed(2)}%,
+    <p class="small">Контуры POC (условная карта, без перенормировки после маски застройки): красный — 50%,
+      оранжевый — 90%, голубой — 99% (тёмная обводка).
+      Частиц в сетке ${(m.particles_in_grid * 100).toFixed(1)}%, POC-масса ${((m.poc_mass || 0) * 100).toFixed(2)}%
+      (на карте после сглаживания/маски ${((m.poc_map_mass || 0) * 100).toFixed(2)}%),
+      на краю ${(m.edge_mass * 100).toFixed(2)}%,
       идут в момент T ${(m.moving_share_at_T * 100).toFixed(0)}%, R=0 у ${(m.R_zero_share * 100).toFixed(0)}%.
-      В жилые зоны вышло и исключено из POC: ${((m.settlement_mass || 0) * 100).toFixed(2)}%.</p>
+      Поглощено жилыми зонами и исключено из POC: ${((m.settlement_mass || 0) * 100).toFixed(2)}%;
+      осталось в стартовой застройке и исключено: ${((m.start_settlement_mass || 0) * 100).toFixed(2)}%;
+      вне сетки: ${((m.outside_grid_mass || 0) * 100).toFixed(2)}%.</p>
     ${snapCtl}
     <table class="reach-table">
       <tr><th>T′</th><th>R90, км</th><th>R99, км</th><th>90%, км²</th><th>R</th><th>G</th></tr>
@@ -421,17 +915,18 @@ function renderPoc(data) {
     <p class="small">Погода: ${w.source || "?"}${w.cached ? " (кэш)" : ""}, ${(w.temp_c || []).join("…")} °C,
       ветер до ${w.wind_max_kmh ?? "?"} км/ч, осадки до ${w.precip_max_mm_h ?? "?"} мм/ч, снег до ${w.snow_depth_max_m ?? "?"} м.
       ${w.note ? "(" + w.note + ")" : ""}</p>
-    <p class="small">Профиль: ${prof.age} лет, ${prof.sex === "f" ? "жен." : "муж."}, ${prof.mass_kg} кг, рост ${prof.height_m} м,
+    <p class="small">Профиль (физика): ${prof.age} лет, ${prof.sex === "f" ? "жен." : "муж."}, ${prof.mass_kg} кг, рост ${prof.height_m} м,
       груз ${prof.pack_kg} кг, подготовка ${prof.activity_rating}/10, здоровье: ${prof.health};
       VO2max ≈ ${prof.vo2max_ml_kg_min} мл/кг/мин, P_lim ≈ ${prof.p_lim_base_w} Вт.</p>
-    <p class="small">Поведение: ${behaviors}.</p>`;
+    <p class="small">Поведенческая тактика: ${behaviors}.
+      ${(data.model && data.model.behavior_model) || "взрослый хайкер (Hashimoto)"}.</p>`;
 
   const snap = el("pocSnap");
   if (snap) snap.addEventListener("input", () => setPocSnapshot(Number(snap.value)));
 
   const crit = (data.warnings && data.warnings.critical) || [];
   const startWarn = data.warnings && data.warnings.start_in_settlement
-    ? "<div>⚠ Точка старта в застройке: связная застройка вокруг старта разрешена, остальные жилые зоны исключаются из POC.</div>"
+    ? "<div>⚠ Точка старта в застройке: из связной застройки вокруг старта можно выйти, но она и остальные жилые зоны исключаются из POC.</div>"
     : "";
   el("reachWarnings").innerHTML = startWarn + crit.map((x) => `<div>⚠ ${x}</div>`).join("");
   const assum = (data.warnings && data.warnings.assumptions) || [];
@@ -439,7 +934,8 @@ function renderPoc(data) {
   el("reachAssumptionList").innerHTML = `
     <ul>${assum.map((a) => `<li>${a}</li>`).join("")}</ul>
     <p class="small">Параметры: T=${p.t_hours} ч · R=${p.radius_km} км · сетка ${p.grid} (шаг ${p.step_m} м) ·
-      частиц ${p.n_particles} · seed ${p.seed} · шаг ${(p.dt_h * 60).toFixed(1)} мин (${p.steps}) · режим ${p.mode} ·
+      частиц ${p.n_particles} · сглаживание ${p.sigma_cells ?? "?"} кл. · перевыбор поведения ${p.decision_interval_h ?? "?"} ч ·
+      seed ${p.seed} · шаг ${(p.dt_h * 60).toFixed(1)} мин (${p.steps}) · режим ${p.mode} ·
       погода ${p.weather_source}.</p>
     <details><summary>Таблица коэффициентов покрова</summary>
       <table class="reach-table"><tr><th>Класс</th><th>День</th><th>Ночь</th></tr>
@@ -467,6 +963,7 @@ async function runPoc() {
   const radiusKm = Number(el("radius").value);
   const n = radiusKm >= 60 ? 1024 : Number(el("gridsize").value);
   const weatherMode = el("weatherMode").value;
+  const activeOverrides = state.activeParams || {};
   const body = {
     lat: state.lat,
     lon: state.lon,
@@ -477,6 +974,8 @@ async function runPoc() {
     start_datetime: el("startDatetime").value || null,
     tz_offset_h: Number(el("tzOffset").value),
     n_particles: Number(el("nParticles").value),
+    sigma_cells: Number(el("pocSigma").value),
+    decision_interval_h: Number(el("decisionInterval").value),
     weather_mode: weatherMode,
     weather: weatherMode === "manual" ? {
       temp_c: Number(el("wTemp").value),
@@ -494,6 +993,8 @@ async function runPoc() {
       health: el("pHealth").value,
       weather_protection: el("pProtection").checked,
     },
+    model_params: Object.keys(activeOverrides).length ? activeOverrides : null,
+    source_run_id: state.sourceRunId || null,
   };
   try {
     const data = await postJson("/api/simulate", body, ctrl.signal, REACH_TIMEOUT_MS);
@@ -507,6 +1008,15 @@ async function runPoc() {
         state.circle.setRadius(finalR * 1000);
       }
       syncOsmToRadius(data.params.lat, data.params.lon, finalR);
+    }
+    state.loadedRequest = body;
+    state.sourceRunId = null;
+    if (data.saved_run) {
+      state.currentRunId = data.saved_run.id;
+      el("rerunBtn").disabled = false;
+      setHistoryStatus(`Сохранено в личном кабинете: ${data.saved_run.title}`);
+      loadHistory();
+      renderHistory();
     }
   } catch (err) {
     if (seq !== state.pocSeq) return;
@@ -579,6 +1089,81 @@ async function runAnalysis() {
     }
   }
 }
+
+el("loginBtn").addEventListener("click", () => authAction("login"));
+el("registerBtn").addEventListener("click", () => authAction("register"));
+el("logoutBtn").addEventListener("click", logout);
+el("changePassBtn").addEventListener("click", changePassword);
+el("saveSettingsBtn").addEventListener("click", saveSettings);
+el("saveCalibrationBtn").addEventListener("click", saveCalibration);
+el("resetCalibrationBtn").addEventListener("click", resetCalibration);
+el("savePresetBtn").addEventListener("click", savePreset);
+el("applyPresetBtn").addEventListener("click", applyPreset);
+el("deletePresetBtn").addEventListener("click", deletePreset);
+el("presetSelect").addEventListener("change", () => {
+  const id = el("presetSelect").value;
+  const preset = (state.presets || []).find((p) => String(p.id) === String(id));
+  if (!preset) return;
+  el("presetName").value = preset.name;
+  populateCalibrationValues(preset.overrides || {});
+});
+el("historyRefresh").addEventListener("click", loadHistory);
+el("historySearch").addEventListener("input", () => {
+  clearTimeout(state.historyTimer);
+  state.historyTimer = setTimeout(loadHistory, 300);
+});
+el("rerunBtn").addEventListener("click", () => {
+  if (!state.loadedRequest) return;
+  state.sourceRunId = state.currentRunId;
+  runPoc();
+});
+el("historyList").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.action;
+  const run = (state.historyRuns || []).find((r) => r.id === id);
+  if (!run) return;
+  if (action === "open") {
+    await openRun(id);
+  } else if (action === "rename") {
+    const title = prompt("Новое название расчёта", run.title);
+    if (title === null) return;
+    try {
+      await apiSend(`/api/runs/${encodeURIComponent(id)}`, "PATCH", { title });
+      await loadHistory();
+    } catch (err) {
+      setHistoryStatus(`Переименование: ${describeError(err)}`, true);
+    }
+  } else if (action === "notes") {
+    const notes = prompt("Заметка к расчёту", run.notes || "");
+    if (notes === null) return;
+    try {
+      await apiSend(`/api/runs/${encodeURIComponent(id)}`, "PATCH", { notes });
+      await loadHistory();
+    } catch (err) {
+      setHistoryStatus(`Заметка: ${describeError(err)}`, true);
+    }
+  } else if (action === "delete") {
+    if (!confirm(`Удалить расчёт «${run.title}»?`)) return;
+    try {
+      await apiSend(`/api/runs/${encodeURIComponent(id)}`, "DELETE");
+      if (state.currentRunId === id) {
+        state.currentRunId = null;
+        state.sourceRunId = null;
+        el("rerunBtn").disabled = true;
+      }
+      await loadHistory();
+    } catch (err) {
+      setHistoryStatus(`Удаление: ${describeError(err)}`, true);
+    }
+  }
+});
+
+loadParamSchema();
+apiGet("/api/auth/me")
+  .then((d) => handleAccount(d, true))
+  .catch(() => handleAccount({ user: null }, false));
 
 fetch("/api/legend")
   .then((r) => r.json())

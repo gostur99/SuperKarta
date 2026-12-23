@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -25,10 +25,12 @@ from pydantic import BaseModel, Field
 import config
 import fatigue
 import grid
+import model_params
 import movement
 import profile as profile_mod
 import simulate
 import sources
+import storage
 import sun
 import terrain
 import weather as weather_mod
@@ -553,9 +555,272 @@ class SimulateRequest(BaseModel):
     weather: ManualWeatherRequest | None = None
     profile: ProfileRequest = Field(default_factory=ProfileRequest)
     behavior_weights: list[float] | None = None
+    decision_interval_h: float | None = Field(default=None, ge=0.0, le=48.0)
+    model_params: dict[str, float] | None = None
     auto_expand: bool = True
-    sigma_cells: float = Field(default=1.0, ge=0.0, le=5.0)
+    sigma_cells: float = Field(default=simulate.DEFAULT_SIGMA_CELLS, ge=0.0, le=5.0)
     snapshot_hours: list[float] | None = None
+    run_title: str | None = Field(default=None, max_length=200)
+    source_run_id: str | None = Field(default=None, max_length=64)
+
+
+class AuthRequest(BaseModel):
+    username: str
+    password: str
+
+
+class PasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class SettingsRequest(BaseModel):
+    settings: dict
+
+
+class CalibrationRequest(BaseModel):
+    overrides: dict[str, float] = Field(default_factory=dict)
+
+
+class PresetRequest(BaseModel):
+    name: str
+    overrides: dict[str, float] = Field(default_factory=dict)
+
+
+class RunUpdateRequest(BaseModel):
+    title: str | None = None
+    notes: str | None = None
+    tags: list[str] | None = None
+
+
+# --------------------------------------------------------------------------
+# Личный кабинет: сессии и калибровка
+# --------------------------------------------------------------------------
+def _session_token(request: Request) -> str | None:
+    return request.cookies.get(storage.SESSION_COOKIE)
+
+
+def _current_user(request: Request) -> dict | None:
+    token = _session_token(request)
+    if not token:
+        return None
+    return storage.user_by_session(token)
+
+
+def _require_user(request: Request) -> dict:
+    user = _current_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Требуется вход в личный кабинет")
+    return user
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        storage.SESSION_COOKIE, token,
+        max_age=storage.SESSION_DAYS * 24 * 3600,
+        httponly=True, samesite="lax", secure=False, path="/",
+    )
+
+
+def _calibration_payload(overrides: dict[str, float]) -> dict:
+    ov = model_params.validate_overrides(overrides)
+    return {
+        "overrides": ov,
+        "effective_params": model_params.effective_values(ov),
+        "params_hash": model_params.params_hash(ov),
+        "algorithm_version": model_params.ALGORITHM_VERSION,
+    }
+
+
+def _account_payload(user: dict) -> dict:
+    st = storage.get_settings(user["id"])
+    ov = model_params.validate_overrides(st["active_params"])
+    return {
+        "user": user,
+        "settings": st["settings"],
+        "active_params": ov,
+        "effective_params": model_params.effective_values(ov),
+        "params_hash": model_params.params_hash(ov),
+        "algorithm_version": model_params.ALGORITHM_VERSION,
+        "presets": storage.list_presets(user["id"]),
+    }
+
+
+@app.get("/api/params/schema")
+def params_schema() -> dict:
+    return model_params.schema()
+
+
+@app.post("/api/auth/register")
+def auth_register(req: AuthRequest, request: Request, response: Response) -> dict:
+    try:
+        user = storage.create_user(req.username, req.password)
+    except storage.StorageError as exc:
+        status = 409 if "существует" in str(exc) else 422
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    token = storage.create_session(user["id"])
+    _set_session_cookie(response, token)
+    return _account_payload(user)
+
+
+@app.post("/api/auth/login")
+def auth_login(req: AuthRequest, response: Response) -> dict:
+    user = storage.authenticate(req.username, req.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+    token = storage.create_session(user["id"])
+    _set_session_cookie(response, token)
+    return _account_payload(user)
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> dict:
+    storage.delete_session(_session_token(request))
+    response.delete_cookie(storage.SESSION_COOKIE, path="/")
+    return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict:
+    user = _current_user(request)
+    if user is None:
+        payload: dict = {"user": None}
+        if getattr(config, "DEMO_SHOW_HINT", True) and config.DEMO_USERNAME:
+            payload["demo"] = {
+                "username": config.DEMO_USERNAME,
+                "password": config.DEMO_PASSWORD,
+            }
+        return payload
+    return _account_payload(user)
+
+
+@app.post("/api/auth/password")
+def auth_password(req: PasswordRequest, request: Request, response: Response) -> dict:
+    user = _require_user(request)
+    try:
+        storage.change_password(user["id"], req.old_password, req.new_password)
+    except storage.StorageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    token = storage.create_session(user["id"])
+    _set_session_cookie(response, token)
+    return {"status": "ok"}
+
+
+@app.put("/api/account/settings")
+def account_settings(req: SettingsRequest, request: Request) -> dict:
+    user = _require_user(request)
+    try:
+        st = storage.set_settings(user["id"], req.settings)
+    except storage.StorageError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"settings": st["settings"]}
+
+
+@app.put("/api/account/calibration")
+def account_calibration(req: CalibrationRequest, request: Request) -> dict:
+    user = _require_user(request)
+    try:
+        payload = _calibration_payload(req.overrides)
+    except model_params.ParamError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    storage.set_active_params(user["id"], payload["overrides"])
+    return payload
+
+
+@app.get("/api/calibration/presets")
+def calibration_presets(request: Request) -> dict:
+    user = _require_user(request)
+    return {"presets": storage.list_presets(user["id"])}
+
+
+@app.post("/api/calibration/presets")
+def calibration_preset_create(req: PresetRequest, request: Request) -> dict:
+    user = _require_user(request)
+    try:
+        ov = model_params.validate_overrides(req.overrides)
+        preset = storage.create_preset(user["id"], req.name, ov)
+    except (model_params.ParamError, storage.StorageError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"preset": preset}
+
+
+@app.put("/api/calibration/presets/{preset_id}")
+def calibration_preset_update(preset_id: int, req: PresetRequest, request: Request) -> dict:
+    user = _require_user(request)
+    try:
+        ov = model_params.validate_overrides(req.overrides)
+        preset = storage.update_preset(user["id"], preset_id, name=req.name, overrides=ov)
+    except (model_params.ParamError, storage.StorageError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Пресет не найден")
+    return {"preset": preset}
+
+
+@app.delete("/api/calibration/presets/{preset_id}")
+def calibration_preset_delete(preset_id: int, request: Request) -> dict:
+    user = _require_user(request)
+    if not storage.delete_preset(user["id"], preset_id):
+        raise HTTPException(status_code=404, detail="Пресет не найден")
+    return {"deleted": True}
+
+
+@app.post("/api/calibration/presets/{preset_id}/activate")
+def calibration_preset_activate(preset_id: int, request: Request) -> dict:
+    user = _require_user(request)
+    presets = storage.list_presets(user["id"])
+    preset = next((p for p in presets if p["id"] == preset_id), None)
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Пресет не найден")
+    payload = _calibration_payload(preset["overrides"])
+    storage.set_active_params(user["id"], payload["overrides"])
+    return payload
+
+
+@app.get("/api/runs")
+def runs_list(request: Request, search: str = "", limit: int = 100, offset: int = 0) -> dict:
+    user = _require_user(request)
+    return {"runs": storage.list_runs(user["id"], search=search, limit=limit, offset=offset)}
+
+
+@app.get("/api/runs/{run_id}")
+def run_get(run_id: str, request: Request) -> dict:
+    user = _require_user(request)
+    run = storage.get_run(user["id"], run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Расчёт не найден")
+    return run
+
+
+@app.patch("/api/runs/{run_id}")
+def run_update(run_id: str, req: RunUpdateRequest, request: Request) -> dict:
+    user = _require_user(request)
+    try:
+        summary = storage.update_run(
+            user["id"], run_id, title=req.title, notes=req.notes, tags=req.tags
+        )
+    except storage.StorageError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if summary is None:
+        raise HTTPException(status_code=404, detail="Расчёт не найден")
+    return {"run": summary}
+
+
+@app.delete("/api/runs/{run_id}")
+def run_delete(run_id: str, request: Request) -> dict:
+    user = _require_user(request)
+    if not storage.delete_run(user["id"], run_id):
+        raise HTTPException(status_code=404, detail="Расчёт не найден")
+    return {"deleted": True}
+
+
+@app.get("/api/runs/{run_id}/artifact/{name}")
+def run_artifact(run_id: str, name: str, request: Request) -> FileResponse:
+    user = _require_user(request)
+    path = storage.artifact_path(user["id"], run_id, name)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Артефакт не найден")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 async def _sim_grid(lat: float, lon: float, radius_km: float, n: int) -> dict:
@@ -678,9 +943,17 @@ def _settlement_mask(g: dict, n: int, osm_settlement: np.ndarray | None) -> np.n
 
 
 @app.post("/api/simulate")
-async def simulate_api(req: SimulateRequest) -> dict:
+async def simulate_api(req: SimulateRequest, request: Request) -> dict:
     """Вероятностная карта местонахождения (POC) — симуляция частиц на горизонте T."""
     started = time.perf_counter()
+    user = _current_user(request)
+    raw_overrides = req.model_params
+    if raw_overrides is None and user is not None:
+        raw_overrides = storage.get_settings(user["id"]).get("active_params") or {}
+    try:
+        overrides = model_params.validate_overrides(raw_overrides)
+    except model_params.ParamError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         start_dt = sun.parse_start_datetime(req.start_datetime, req.tz_offset_h)
     except ValueError as exc:
@@ -721,6 +994,19 @@ async def simulate_api(req: SimulateRequest) -> dict:
 
     radius = float(req.radius_km)
     n = int(req.n)
+    async with _calc_lock:
+        with model_params.apply_overrides(overrides):
+            return await _simulate_with_lock(
+                req, user, started, start_dt, prof, weather, behavior_weights,
+                radius, n, overrides,
+            )
+
+
+async def _simulate_with_lock(
+    req: SimulateRequest, user: dict | None, started: float,
+    start_dt, prof, weather, behavior_weights, radius: float, n: int,
+    overrides: dict[str, float],
+) -> dict:
     critical: list[str] = []
     runs: list[dict] = []
     final: dict | None = None
@@ -730,111 +1016,109 @@ async def simulate_api(req: SimulateRequest) -> dict:
     expanded_from = None
     start_in_settlement = False
     day_only = req.mode == "day_only"
+    for _attempt in range(12):
+        # С R≥60 км шаг не грубее ~117 м: принудительно n=1024.
+        n = max(n, config.LARGE_RADIUS_GRID) if radius >= config.LARGE_RADIUS_KM else n
+        g = await _sim_grid(req.lat, req.lon, radius, n)
+        radius_m = radius * 1000.0
+        bbox = g["bbox"]
+        local_crit: list[str] = []
 
-    async with _calc_lock:
-        for _attempt in range(12):
-            # С R≥60 км шаг не грубее ~117 м: принудительно n=1024.
-            n = max(n, config.LARGE_RADIUS_GRID) if radius >= config.LARGE_RADIUS_KM else n
-            g = await _sim_grid(req.lat, req.lon, radius, n)
-            radius_m = radius * 1000.0
-            bbox = g["bbox"]
-            local_crit: list[str] = []
-
-            if g["fractions"] is not None and g["class_ids"] is not None:
-                c_day, _known, _expert = await asyncio.to_thread(
-                    movement.cover_costs, g["fractions"], g["class_ids"], False
-                )
-                c_night = None
-                if req.mode == "round_the_clock":
-                    c_night, _kn2, _ex2 = await asyncio.to_thread(
-                        movement.cover_costs, g["fractions"], g["class_ids"], True
-                    )
-                eta = await asyncio.to_thread(movement.cover_eta, g["fractions"], g["class_ids"])
-            else:
-                c_day = np.full((n, n), movement.UNKNOWN_COVER_C_DAY, dtype=np.float32)
-                c_night = (
-                    np.full((n, n), movement.UNKNOWN_COVER_C_NIGHT, dtype=np.float32)
-                    if req.mode == "round_the_clock" else None
-                )
-                eta = np.full((n, n), movement.UNKNOWN_COVER_ETA, dtype=np.float32)
-                local_crit.append(
-                    "Покров WorldCover недоступен: скорость и энергозатраты приняты по неизвестному покрову (допущение)."
-                )
-
-            elevation = g["elevation"]
-            if elevation is None:
-                elevation = np.zeros((n, n), dtype=np.float32)
-                local_crit.append("Рельеф (DEM) недоступен: уклон не учтён, расчёт неполный.")
-            else:
-                missing = int((~np.isfinite(elevation)).sum())
-                if missing:
-                    local_crit.append(f"Рельеф: {missing} клеток без высот — уклон для них не учтён.")
-
-            try:
-                elements, tiles, failed, truncated, timed_out = await _osm_raw_elements(bbox)
-            except Exception as exc:
-                elements, tiles, failed, truncated, timed_out = [], 0, 0, 0, False
-                local_crit.append(
-                    f"OSM недоступен ({exc}): дороги, водотоки, мосты и броды не учтены; "
-                    "широкая вода считается непроходимой."
-                )
-            if failed:
-                local_crit.append(
-                    f"OSM: {failed} из {tiles} тайлов не загрузились — объекты неполные"
-                    " (мосты на них могут отсутствовать, широкая вода тогда непроходима)."
-                )
-            if timed_out:
-                local_crit.append(f"OSM: общий дедлайн {config.OSM_TIMEOUT:.0f} с истёк, часть тайлов не дождалась.")
-            if truncated:
-                local_crit.append(
-                    f"OSM: {truncated} тайлов обрезаны лимитом {config.OSM_TILE_LIMIT} объектов — возможны пропуски."
-                )
-            osm = await asyncio.to_thread(
-                terrain.rasterize_osm, elements, req.lat, req.lon, radius_m, g["step_m"], n
+        if g["fractions"] is not None and g["class_ids"] is not None:
+            c_day, _known, _expert = await asyncio.to_thread(
+                movement.cover_costs, g["fractions"], g["class_ids"], False
             )
-            ww, wn = g.get("water_wide"), g.get("water_narrow")
-            water_wide = None if ww is None else (ww >= config.WATER_WIDE_FRAC)
-            water_narrow = None if wn is None else (wn >= config.WATER_NARROW_FRAC)
-            settlement = _settlement_mask(g, n, osm.get("settlement"))
-            ter = await asyncio.to_thread(
-                terrain.prepare_terrain,
-                elevation, c_day, c_night,
-                osm["road_dir"], osm["river"], osm["ford"], osm["bridge"],
-                eta=eta, water_wide=water_wide, water_narrow=water_narrow,
-                radius_m=radius_m, start_cell=(n // 2, n // 2),
-                settlement=settlement,
+            c_night = None
+            if req.mode == "round_the_clock":
+                c_night, _kn2, _ex2 = await asyncio.to_thread(
+                    movement.cover_costs, g["fractions"], g["class_ids"], True
+                )
+            eta = await asyncio.to_thread(movement.cover_eta, g["fractions"], g["class_ids"])
+        else:
+            c_day = np.full((n, n), movement.UNKNOWN_COVER_C_DAY, dtype=np.float32)
+            c_night = (
+                np.full((n, n), movement.UNKNOWN_COVER_C_NIGHT, dtype=np.float32)
+                if req.mode == "round_the_clock" else None
             )
-            res = await asyncio.to_thread(
-                simulate.simulate_poc,
-                ter, lat0=req.lat, lon0=req.lon, radius_km=radius, horizon_h=req.t_hours,
-                profile=prof, weather=weather, start_dt=start_dt, day_only=day_only,
-                n_particles=req.n_particles, seed=req.seed, dt_h=req.dt_h,
-                behavior_weights=behavior_weights, snapshot_hours=req.snapshot_hours,
-                sigma_cells=req.sigma_cells,
+            eta = np.full((n, n), movement.UNKNOWN_COVER_ETA, dtype=np.float32)
+            local_crit.append(
+                "Покров WorldCover недоступен: скорость и энергозатраты приняты по неизвестному покрову (допущение)."
             )
-            edge_mass = float(res["metrics"]["edge_mass"])
-            touched = edge_mass > config.EDGE_MASS_EXPAND
-            runs.append({
-                "radius_km": radius, "edge_reached": touched,
-                "edge_mass": round(edge_mass, 5),
-                "r90_km": res["metrics"]["r90_km"], "grid": n,
-                "seconds": round(time.perf_counter() - started, 2),
-            })
-            final, final_res = g, res
-            final_osm = osm
-            start_in_settlement = bool(ter.get("start_in_settlement"))
-            final_osm_info = {
-                "elements": len(elements), "tiles": tiles, "failed": failed,
-                "truncated": truncated, "timed_out": timed_out,
-            }
-            if touched and req.auto_expand and radius < config.MAX_RADIUS_KM - 1e-6:
-                if expanded_from is None:
-                    expanded_from = radius
-                critical = local_crit
-                radius = min(radius * 2.0, config.MAX_RADIUS_KM)
-                continue
+
+        elevation = g["elevation"]
+        if elevation is None:
+            elevation = np.zeros((n, n), dtype=np.float32)
+            local_crit.append("Рельеф (DEM) недоступен: уклон не учтён, расчёт неполный.")
+        else:
+            missing = int((~np.isfinite(elevation)).sum())
+            if missing:
+                local_crit.append(f"Рельеф: {missing} клеток без высот — уклон для них не учтён.")
+
+        try:
+            elements, tiles, failed, truncated, timed_out = await _osm_raw_elements(bbox)
+        except Exception as exc:
+            elements, tiles, failed, truncated, timed_out = [], 0, 0, 0, False
+            local_crit.append(
+                f"OSM недоступен ({exc}): дороги, водотоки, мосты и броды не учтены; "
+                "широкая вода считается непроходимой."
+            )
+        if failed:
+            local_crit.append(
+                f"OSM: {failed} из {tiles} тайлов не загрузились — объекты неполные"
+                " (мосты на них могут отсутствовать, широкая вода тогда непроходима)."
+            )
+        if timed_out:
+            local_crit.append(f"OSM: общий дедлайн {config.OSM_TIMEOUT:.0f} с истёк, часть тайлов не дождалась.")
+        if truncated:
+            local_crit.append(
+                f"OSM: {truncated} тайлов обрезаны лимитом {config.OSM_TILE_LIMIT} объектов — возможны пропуски."
+            )
+        osm = await asyncio.to_thread(
+            terrain.rasterize_osm, elements, req.lat, req.lon, radius_m, g["step_m"], n
+        )
+        ww, wn = g.get("water_wide"), g.get("water_narrow")
+        water_wide = None if ww is None else (ww >= config.WATER_WIDE_FRAC)
+        water_narrow = None if wn is None else (wn >= config.WATER_NARROW_FRAC)
+        settlement = _settlement_mask(g, n, osm.get("settlement"))
+        ter = await asyncio.to_thread(
+            terrain.prepare_terrain,
+            elevation, c_day, c_night,
+            osm["road_dir"], osm["river"], osm["ford"], osm["bridge"],
+            eta=eta, water_wide=water_wide, water_narrow=water_narrow,
+            radius_m=radius_m, start_cell=(n // 2, n // 2),
+            settlement=settlement,
+        )
+        res = await asyncio.to_thread(
+            simulate.simulate_poc,
+            ter, lat0=req.lat, lon0=req.lon, radius_km=radius, horizon_h=req.t_hours,
+            profile=prof, weather=weather, start_dt=start_dt, day_only=day_only,
+            n_particles=req.n_particles, seed=req.seed, dt_h=req.dt_h,
+            behavior_weights=behavior_weights, snapshot_hours=req.snapshot_hours,
+            sigma_cells=req.sigma_cells, decision_interval_h=req.decision_interval_h,
+        )
+        edge_mass = float(res["metrics"]["edge_mass"])
+        touched = edge_mass > config.EDGE_MASS_EXPAND
+        runs.append({
+            "radius_km": radius, "edge_reached": touched,
+            "edge_mass": round(edge_mass, 5),
+            "r90_km": res["metrics"]["r90_km"], "grid": n,
+            "seconds": round(time.perf_counter() - started, 2),
+        })
+        final, final_res = g, res
+        final_osm = osm
+        start_in_settlement = bool(ter.get("start_in_settlement"))
+        final_osm_info = {
+            "elements": len(elements), "tiles": tiles, "failed": failed,
+            "truncated": truncated, "timed_out": timed_out,
+        }
+        if touched and req.auto_expand and radius < config.MAX_RADIUS_KM - 1e-6:
+            if expanded_from is None:
+                expanded_from = radius
             critical = local_crit
-            break
+            radius = min(radius * 2.0, config.MAX_RADIUS_KM)
+            continue
+        critical = local_crit
+        break
 
     assert final is not None and final_res is not None
     surface_n = min(n, 512)
@@ -869,10 +1153,17 @@ async def simulate_api(req: SimulateRequest) -> dict:
             f"увеличьте радиус (лимит {config.MAX_RADIUS_KM:g} км) или уменьшите T."
         )
     if metrics["r99_km"] < 1e-6:
-        if metrics.get("settlement_mass", 0.0) > 0.999:
-            critical.append(
-                "Все частицы вошли в жилые зоны и исключены из POC — уменьшите T или проверьте маску застройки."
-            )
+        excluded_total = metrics.get("settlement_mass", 0.0) + metrics.get("start_settlement_mass", 0.0)
+        if excluded_total > 0.999:
+            if metrics.get("start_settlement_mass", 0.0) > 0.001:
+                critical.append(
+                    "Все частицы остались в стартовой застройке или вошли в жилые зоны и исключены из POC — "
+                    "увеличьте T или проверьте маску застройки."
+                )
+            else:
+                critical.append(
+                    "Все частицы вошли в жилые зоны и исключены из POC — уменьшите T или проверьте маску застройки."
+                )
         else:
             critical.append("Частицы не удалились от точки старта при заданных параметрах.")
 
@@ -889,10 +1180,16 @@ async def simulate_api(req: SimulateRequest) -> dict:
     else:
         assumptions.append("Режим «круглосуточно»: ночью используются ночные коэффициенты C (экспертные допущения).")
     assumptions.append(f"Погода: {weather.note or weather.source}.")
+    if overrides:
+        assumptions.append(
+            "Изменены параметры модели вручную (калибровка): "
+            + "; ".join(model_params.describe_overrides(overrides))
+            + "."
+        )
     if start_in_settlement:
         assumptions.append(
-            "Точка старта в застройке: связная застройка вокруг старта разрешена (частицы могут выйти), "
-            "другие жилые зоны поглощают частицы."
+            "Точка старта в застройке: связная застройка вокруг старта разрешена для выхода, но её клетки "
+            "исключены из POC (доля — start_settlement_mass); другие жилые зоны поглощают частицы."
         )
     assumptions.extend(profile_mod.ASSUMPTIONS)
     assumptions.extend(fatigue.ASSUMPTIONS)
@@ -920,7 +1217,14 @@ async def simulate_api(req: SimulateRequest) -> dict:
     prof_info = prof.to_dict()
     prof_info["vo2max_ml_kg_min"] = round(profile_mod.vo2max_ml_kg_min(prof), 2)
     prof_info["p_lim_base_w"] = round(profile_mod.sustainable_power_w(prof), 1)
-    return {
+    mp_snapshot = {
+        "algorithm_version": model_params.ALGORITHM_VERSION,
+        "params_hash": model_params.params_hash(overrides),
+        "overrides": overrides,
+        "effective": model_params.effective_values(overrides),
+        "modified": bool(overrides),
+    }
+    payload = {
         "status": "ok",
         "seconds": round(time.perf_counter() - started, 2),
         "params": {
@@ -930,7 +1234,10 @@ async def simulate_api(req: SimulateRequest) -> dict:
             "mode": req.mode, "start_datetime": None if start_dt is None else start_dt.isoformat(),
             "n_particles": req.n_particles, "seed": req.seed,
             "dt_h": round(final_res["dt_h"], 5), "steps": final_res["steps"],
+            "sigma_cells": req.sigma_cells,
+            "decision_interval_h": final_res["decision_interval_h"],
             "weather_mode": req.weather_mode, "weather_source": weather.source,
+            "model_params": mp_snapshot,
         },
         "runs": runs,
         "expanded": expanded_from is not None,
@@ -964,9 +1271,22 @@ async def simulate_api(req: SimulateRequest) -> dict:
             "behavior_names": list(simulate.BEHAVIOR_NAMES),
             "behavior_labels": simulate.BEHAVIOR_LABELS,
             "behavior_weights": final_res["behavior_weights"],
+            "behavior_model": "взрослый хайкер (Hashimoto 2022/2026); другие LPT не калиброваны",
+            "model_params": mp_snapshot,
         },
         "attribution": config.ATTRIBUTION,
     }
+    if user is not None:
+        try:
+            saved = await asyncio.to_thread(
+                storage.save_run, user["id"], req.model_dump(), payload
+            )
+            payload["saved_run"] = saved
+        except Exception as exc:  # расчёт не должен пропадать из-за сбоя сохранения
+            payload["warnings"]["critical"].append(
+                f"Не удалось сохранить расчёт в личный кабинет: {type(exc).__name__}: {exc}"
+            )
+    return payload
 
 
 @app.get("/api/overlay/{name}")

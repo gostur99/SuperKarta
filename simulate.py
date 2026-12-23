@@ -1,20 +1,21 @@
 """Вероятностная карта местонахождения (POC) — particle filter на numpy.
 
-Частица: позиция (м от центра), направление, одна из 6 стратегий поведения
-(Hashimoto et al. 2022), ресурсы R/G, время бодрствования. Шаг dt — календарное
-время; местность/покров/дороги/вода, погода и усталость меняют скорость и
-доступность клеток. Ночь в режиме «только днём» — отдых/сон до рассвета.
+Частица: позиция (м от центра), направление, одна из 7 стратегий поведения
+(random, route, direction, stay, view, backtrack, contour), ресурсы R/G,
+время бодрствования. Шаг dt — календарное время; местность/покров/дороги/вода,
+погода и усталость меняют скорость и доступность клеток. Ночь в режиме
+«только днём» — отдых/сон до рассвета.
 
-Поведения (индексы 0..5, как в Hashimoto 2022): random, route, direction,
-stay, view, backtrack; дополнительно контуринг (сохранение высоты) вынесен
-внутрь random/route? Нет: контуринг — отдельная стратегия `contour` (индекс 6),
-т.к. требуется постановкой; приор по 6 стратегиям равномерный (beh_dist_6.csv
-в репозитории Hashimoto — равномерная сетка сочетаний 6 поведений), контуринг
-добавлен с весом 0 (не входит в базовый приор) или заменяет часть? В MVP
-используются 6 стратегий Hashimoto + контуринг как седьмая с нулевым приором
-по умолчанию (включается параметром contour_weight).
+Поведение по умолчанию — профиль взрослого хайкера Hashimoto et al. (2022):
+p_hiker = [RW 0.055, RT 0.377, DT 0.559, SP 0.003, VE 0.006, BT 0.0] для
+6 стратегий; контуринг (CT, индекс 6) вынесен седьмой стратегией с весом 0
+по умолчанию и включается только ручными весами. Стратегия сохраняется до
+временной точки принятия решения (по умолчанию каждые 3 ч, Hashimoto et al.
+2026) или до столкновения с барьером; затем перевыбирается по PMF. Backtrack
+идёт по собственному следу частицы, а не к точке старта.
 
-Все эвристики поворотов/притяжения — явные допущения (ASSUMPTIONS).
+Численные коэффициенты поведения (повороты, притяжение, порог контуринга) —
+явные допущения (ASSUMPTIONS).
 """
 from __future__ import annotations
 
@@ -38,11 +39,12 @@ BEHAVIOR_LABELS = {
     "direction": "движение по направлению",
     "stay": "остановка на месте",
     "view": "выход на обзорную точку",
-    "backtrack": "возврат к старту",
+    "backtrack": "возврат по своему следу",
     "contour": "движение по горизонтали (контуринг)",
 }
-# Равномерный приор по 6 стратегиям Hashimoto (beh_dist_6.csv — равномерная сетка).
-BASE_WEIGHTS = np.array([1/6, 1/6, 1/6, 1/6, 1/6, 1/6], dtype=np.float64)
+# Профиль взрослого хайкера Hashimoto et al. (2022), 6 стратегий:
+# [RW, RT, DT, SP, VE, BT] = [0.055, 0.377, 0.559, 0.003, 0.006, 0.0].
+BASE_WEIGHTS = np.array([0.055, 0.377, 0.559, 0.003, 0.006, 0.0], dtype=np.float64)
 
 # --- Допущения поведения/шага (не измерения) ---
 RANDOM_TURN_SIGMA = 0.35      # рад за шаг (5 мин)
@@ -52,26 +54,33 @@ ROUTE_SIGMA = 0.08
 VIEW_STEER = 0.30
 VIEW_SIGMA = 0.10
 VIEW_MAX_H = 3.0              # ч идти к обзорной точке, затем остановка
-BACKTRACK_STEER = 0.25
+BACKTRACK_STEER = 0.25        # доля поворота к предыдущей точке своего следа
 BACKTRACK_SIGMA = 0.10
-CONTOUR_TURN = 0.35           # рад за шаг при уклоне вдоль движения
 CONTOUR_SIGMA = 0.05
-CONTOUR_SLOPE_EPS = 0.005
+CONTOUR_ELEV_THRESHOLD_M = 5.0  # допущение: порог |Δвысоты| для CT (в SI Hashimoto 2026 значение иное/не извлечено)
+DEFAULT_DECISION_INTERVAL_H = 3.0  # Hashimoto et al. 2026: DPT 3 ч — лучший Jaccard (~2 %)
 DEFAULT_DT_H = 1.0 / 12.0     # 5 минут
-DEFAULT_PARTICLES = 6000
-DEFAULT_SIGMA_CELLS = 1.0
+DEFAULT_PARTICLES = 12000
+DEFAULT_SIGMA_CELLS = 2.0
 
 ASSUMPTIONS = [
-    "Приор 6 стратегий Hashimoto (2022) равномерный: файл beh_dist_6.csv — равномерная сетка сочетаний 6 поведений; контуринг по умолчанию выключен (вес 0).",
-    "Шаг симуляции 5 мин; повороты/притяжение к дорогам/высоте — экспертные допущения (константы в simulate.py).",
+    "Поведение по умолчанию — профиль взрослого хайкера Hashimoto et al. (2022): "
+    "random 5.5 %, route 37.7 %, direction 55.9 %, stay 0.3 %, view 0.6 %, backtrack 0 %; "
+    "контуринг (CT) выключен (вес 0) и включается только ручными весами.",
+    "Стратегия сохраняется до временной точки принятия решения (по умолчанию 3 ч, Hashimoto et al. 2026) "
+    "или до столкновения с барьером; затем перевыбирается по PMF. Backtrack идёт по собственному следу частицы.",
+    "Шаг симуляции 5 мин; повороты/притяжение к дорогам/высоте, порог контуринга — экспертные допущения (константы в simulate.py).",
     "Одна стартовая точка без начального разброса; частицы стартуют в центре с R=1, G=1.",
     "Погода и освещённость одни на весь радиус (одна точка старта).",
     "При старте без даты ночь не учитывается; с датой — по солнечной высоте (sun.py).",
     "Движение по непрерывной позиции с подшагами <= 0.6 клетки; широкая вода — барьер (кроме моста/брода).",
     "Жилые зоны (WorldCover класс 50 и OSM landuse=residential/commercial/industrial/construction/retail): "
     "частица, вошедшая в застройку, считается вышедшей к жилью и исключается из POC (доля — settlement_mass).",
-    "Если точка старта в застройке, связная застройка вокруг старта разрешена — частицы могут выйти из неё; "
-    "остальные жилые зоны по-прежнему поглощают частицы.",
+    "Если точка старта в застройке, связная застройка вокруг старта разрешена для выхода, но её клетки также "
+    "исключаются из POC (доля — start_settlement_mass); остальные жилые зоны поглощают частицы.",
+    "Учёт массы: poc_mass + settlement_mass + start_settlement_mass + outside_grid_mass = 1; "
+    "сглаживание POC — только визуализация, после маски застройки карта не перенормируется.",
+    "Средние R/G/awake, доли R=0 и движения считаются только по живым частицам; behavior — по живым после перевыбора.",
 ]
 
 
@@ -101,8 +110,11 @@ def _turn_to(heading, target, strength, noise):
 
 
 def smooth_poc(poc: np.ndarray, sigma_cells: float = DEFAULT_SIGMA_CELLS) -> np.ndarray:
-    """Гауссово сглаживание POC (сепарабельное, без scipy); сумма сохраняется."""
+    """Гауссово сглаживание POC (сепарабельное, без scipy); масса сохраняется."""
     p = np.asarray(poc, dtype=np.float64)
+    total_in = float(p.sum())
+    if total_in <= 0.0:
+        return np.zeros_like(p, dtype=np.float32)
     if sigma_cells <= 0:
         return p.astype(np.float32)
     r = max(1, int(math.ceil(3.0 * sigma_cells)))
@@ -117,9 +129,10 @@ def smooth_poc(poc: np.ndarray, sigma_cells: float = DEFAULT_SIGMA_CELLS) -> np.
     out2 = np.zeros_like(p)
     for t, w in enumerate(k):
         out2 += w * pad[:, t:t + p.shape[1]]
-    s = out2.sum()
+    # Свёртка сохраняет сумму; правка только на округление до исходной массы.
+    s = float(out2.sum())
     if s > 0:
-        out2 /= s
+        out2 *= total_in / s
     return out2.astype(np.float32)
 
 
@@ -220,12 +233,17 @@ def simulate_poc(
     snapshot_hours: list[float] | None = None,
     sigma_cells: float = DEFAULT_SIGMA_CELLS,
     initial_heading: float | None = None,
+    decision_interval_h: float | None = None,
 ) -> dict:
     """Симуляция частиц до horizon_h; возвращает POC, метрики и срезы по времени."""
     if horizon_h <= 0:
         raise ValueError("horizon_h должен быть > 0")
     if n_particles <= 0:
         raise ValueError("n_particles должен быть > 0")
+    if decision_interval_h is None:
+        decision_interval_h = float(DEFAULT_DECISION_INTERVAL_H)
+    if decision_interval_h < 0:
+        raise ValueError("decision_interval_h должен быть >= 0")
     n = int(terrain["n"])
     step = float(terrain["step"])
     radius_m = float(radius_km) * 1000.0
@@ -258,6 +276,28 @@ def simulate_poc(
     G = np.ones(n_particles, dtype=np.float64)
     awake = np.zeros(n_particles, dtype=np.float64)
 
+    # След частицы для backtrack (нужен, только если BT есть в PMF).
+    has_bt = bool(weights[BACKTRACK] > 0.0)
+    bt_idx = np.full(n_particles, -1, dtype=np.int32)
+    trail_x = np.zeros((n_particles, n_steps + 1), dtype=np.float32) if has_bt else None
+    trail_y = np.zeros((n_particles, n_steps + 1), dtype=np.float32) if has_bt else None
+
+    def resample_behaviors(idx: np.ndarray, prev_step: int) -> None:
+        """Перевыбор стратегии для idx; при входе в BT — идти по своему следу."""
+        if idx.size == 0:
+            return
+        old = beh[idx]
+        new = _sample_behaviors(rng, idx.size, weights)
+        beh[idx] = new
+        view_walk[idx] = 0.0
+        if has_bt:
+            was_bt = old == BACKTRACK
+            now_bt = new == BACKTRACK
+            enter = now_bt & ~was_bt
+            leave = ~now_bt
+            bt_idx[idx[enter]] = max(prev_step, -1)
+            bt_idx[idx[leave]] = -1
+
     prof = profile.validate()
     p_lim_base = profile_mod.sustainable_power_w(prof)
     speed_k = profile_mod.speed_factor(prof)
@@ -278,6 +318,13 @@ def simulate_poc(
         if terrain.get("absorb") is None
         else terrain["absorb"].ravel()
     )
+    settle = (
+        np.zeros(n * n, dtype=bool)
+        if terrain.get("settlement") is None
+        else np.asarray(terrain["settlement"], dtype=bool).ravel()
+    )
+    settle_grid = settle.reshape(n, n)
+    has_settlement = bool(settle.any())
     road_ax = terrain["road_ax"].ravel()
     road_ay = terrain["road_ay"].ravel()
     road_attr = terrain["road_attr"].ravel()
@@ -298,12 +345,62 @@ def simulate_poc(
     recorded: list[dict] = []
     recorded_pocs: list[np.ndarray] = []
 
-    def hist_poc():
+    def state_stats(moving_mask: np.ndarray) -> dict:
+        """Единый учёт массы и метрик состояния (для срезов и финала)."""
         rr, cc, flat, inside = _cell_lookup(x, y, radius_m, step, n)
-        inside = inside & alive
-        cnt = np.bincount(flat[inside], minlength=n * n).astype(np.float64)
-        return (cnt / n_particles).reshape(n, n).astype(np.float32)
+        alive_in = alive & inside
+        alive_out = alive & ~inside
+        in_settle = alive_in & settle[flat] if has_settlement else np.zeros(n_particles, dtype=bool)
+        ok = alive_in & ~in_settle  # частицы, попадающие в POC (клетки застройки исключены)
+        cnt = np.bincount(flat[ok], minlength=n * n).astype(np.float64)
+        raw = (cnt / n_particles).reshape(n, n).astype(np.float32)
 
+        n_alive = int(alive.sum())
+        n_ok = int(ok.sum())
+        r_km = np.hypot(x[ok], y[ok]) / 1000.0
+        if r_km.size:
+            q50, q90, q99 = np.quantile(r_km, [0.5, 0.90, 0.99])
+            mean_r = float(r_km.mean())
+        else:
+            q50 = q90 = q99 = mean_r = 0.0
+        on_edge = ok & ((rr == 0) | (rr == n - 1) | (cc == 0) | (cc == n - 1))
+        edge_mass = float(on_edge.sum() / n_ok) if n_ok > 0 else 0.0
+        if n_alive:
+            mean_R = float(R[alive].mean())
+            mean_G = float(G[alive].mean())
+            R_zero_share = float((R[alive] <= 1e-9).mean())
+            mean_awake = float(awake[alive].mean())
+            moving_share = float(moving_mask[alive].mean())
+        else:
+            mean_R = mean_G = R_zero_share = mean_awake = moving_share = 0.0
+        return {
+            "rr": rr, "cc": cc, "flat": flat,
+            "raw": raw,
+            "ok": ok, "in_settle": in_settle,
+            "n_alive": n_alive, "n_ok": n_ok,
+            "q50": float(q50), "q90": float(q90), "q99": float(q99),
+            "mean_r_km": mean_r,
+            "edge_mass": edge_mass,
+            "poc_mass": float(raw.sum()),
+            "settlement_mass": float((~alive).sum() / n_particles),
+            "start_settlement_mass": float(in_settle.sum() / n_particles),
+            "outside_grid_mass": float(alive_out.sum() / n_particles),
+            "particles_in_grid": float(alive_in.sum() / n_particles),
+            "mean_R": mean_R, "mean_G": mean_G,
+            "R_zero_share": R_zero_share,
+            "mean_awake_h": mean_awake,
+            "moving_share": moving_share,
+        }
+
+    def finalize_poc(raw):
+        p = smooth_poc(raw, sigma_cells)
+        if has_settlement:
+            p[settle_grid] = 0.0
+        return p  # без перенормировки после маски застройки
+
+    beh_clock = 0.0
+    next_decision = float(decision_interval_h) if decision_interval_h > 0 else float("inf")
+    moving = np.zeros(n_particles, dtype=bool)
     t = 0.0
     for k in range(1, n_steps + 1):
         mid = t + 0.5 * dt
@@ -311,11 +408,21 @@ def simulate_poc(
         allowed = (not day_only) or (not night_now)
         ws = weather.at(mid)
 
+        # Временные точки принятия решения: перевыбор поведения по PMF
+        # (календарь идёт только по бодрствующему/разрешённому времени).
+        if allowed and decision_interval_h > 0:
+            beh_clock += dt
+            while beh_clock + 1e-9 >= next_decision:
+                resample_behaviors(np.flatnonzero(alive), k - 1)
+                next_decision += decision_interval_h
+
         rr, cc, flat, inside = _cell_lookup(x, y, radius_m, step, n)
 
         # --- 1. Поведение: выбор направления ---
         view_done = (beh == VIEW) & (view_walk >= VIEW_MAX_H)
-        active = alive & allowed & (beh != STAY) & (~view_done)
+        bt_idle = (beh == BACKTRACK) & (bt_idx < 0)
+        active = alive & allowed & (beh != STAY) & (~view_done) & (~bt_idle)
+        ct_stopped = np.zeros(n_particles, dtype=bool)
 
         # random
         idx = np.flatnonzero(active & (beh == RANDOM))
@@ -364,34 +471,60 @@ def simulate_poc(
             if np.any(~attr):
                 h[~attr] += rng.normal(0.0, RANDOM_TURN_SIGMA, int((~attr).sum()))
             heading[idx] = h
-        # backtrack: к центру
+        # backtrack: по собственному следу (от последней точки назад)
         idx = np.flatnonzero(active & (beh == BACKTRACK))
-        if idx.size:
-            d = np.hypot(x[idx], y[idx])
-            target = np.arctan2(-y[idx], -x[idx])
-            noise = rng.normal(0.0, BACKTRACK_SIGMA, idx.size)
-            h = heading[idx]
-            far = d > 0.5 * step
-            if np.any(far):
-                h[far] = _turn_to(h[far], target[far], BACKTRACK_STEER, noise[far])
-            if np.any(~far):
-                h[~far] += rng.normal(0.0, RANDOM_TURN_SIGMA, int((~far).sum()))
-            heading[idx] = h
-        # contour: держать высоту
+        if idx.size and has_bt:
+            tol = max(0.15 * step, 1.0)
+            while True:
+                has = bt_idx[idx] >= 0
+                if not has.any():
+                    break
+                bi = np.maximum(bt_idx[idx], 0)
+                tx = trail_x[idx, bi].astype(np.float64)
+                ty = trail_y[idx, bi].astype(np.float64)
+                close = has & (np.hypot(tx - x[idx], ty - y[idx]) <= tol)
+                if not close.any():
+                    break
+                bt_idx[idx[close]] -= 1
+            has = bt_idx[idx] >= 0
+            if has.any():
+                ii = idx[has]
+                bi = bt_idx[ii]
+                tx = trail_x[ii, bi].astype(np.float64)
+                ty = trail_y[ii, bi].astype(np.float64)
+                target = np.arctan2(ty - y[ii], tx - x[ii])
+                noise = rng.normal(0.0, BACKTRACK_SIGMA, ii.size)
+                heading[ii] = _turn_to(heading[ii], target, BACKTRACK_STEER, noise)
+        # contour: из трёх передних клеток (по -45/0/+45° к курсу) выбрать
+        # клетку с минимальным |Δвысоты| не выше порога; иначе остаться на месте.
         idx = np.flatnonzero(active & (beh == CONTOUR))
         if idx.size:
             f = flat[idx]
-            h = heading[idx]
-            slope_h = dzdx[f] * np.cos(h) + dzdy[f] * np.sin(h)
-            turn = np.where(slope_h > CONTOUR_SLOPE_EPS, -side[idx] * CONTOUR_TURN,
-                            np.where(slope_h < -CONTOUR_SLOPE_EPS, side[idx] * CONTOUR_TURN, 0.0))
-            heading[idx] = h + turn + rng.normal(0.0, CONTOUR_SIGMA, idx.size)
+            best_delta = np.full(idx.size, np.inf, dtype=np.float64)
+            best_dir = heading[idx].copy()
+            for off in (-math.pi / 4.0, 0.0, math.pi / 4.0):
+                ang = heading[idx] + off
+                dx = step * np.cos(ang)
+                dy = step * np.sin(ang)
+                # прибл. изменение высоты на одну клетку по локальному градиенту
+                dz = np.abs(dzdx[f] * dx + dzdy[f] * dy)
+                valid = (dz <= CONTOUR_ELEV_THRESHOLD_M) & (dz < best_delta)
+                if np.any(valid):
+                    best_delta[valid] = dz[valid]
+                    best_dir[valid] = ang[valid]
+            ok_ct = np.isfinite(best_delta)
+            if np.any(ok_ct):
+                heading[idx[ok_ct]] = best_dir[ok_ct] + rng.normal(0.0, CONTOUR_SIGMA, int(ok_ct.sum()))
+            ct_stopped[idx[~ok_ct]] = True
 
         # нормализуем угол
         heading = (heading + math.pi) % (2.0 * math.pi) - math.pi
 
         # --- 2. Скорость по местности ---
-        moving = alive & allowed & (beh != STAY) & (~((beh == VIEW) & (view_walk >= VIEW_MAX_H)))
+        bt_idle = (beh == BACKTRACK) & (bt_idx < 0)
+        moving = (
+            alive & allowed & (beh != STAY) & (~view_done) & (~bt_idle) & (~ct_stopped)
+        )
         cos_h = np.cos(heading)
         sin_h = np.sin(heading)
         slope = np.clip(dzdx[flat] * cos_h + dzdy[flat] * sin_h, -1.0, 1.0)
@@ -415,6 +548,14 @@ def simulate_poc(
         )
         R, G, awake = out["R"], out["G"], out["awake_h"]
         dist = np.where(moving, out["dist_m"], 0.0)
+        if has_bt:
+            # не перешагивать точку своего следа: остаток шага не больше пути до неё
+            bt_act = moving & (beh == BACKTRACK) & (bt_idx >= 0)
+            if bt_act.any():
+                ii = np.flatnonzero(bt_act)
+                bi = bt_idx[ii]
+                rem = np.hypot(trail_x[ii, bi] - x[ii], trail_y[ii, bi] - y[ii])
+                dist[ii] = np.minimum(dist[ii], rem)
         view_walk = view_walk + np.where(moving & (beh == VIEW), dt, 0.0)
 
         # --- 4. Перемещение с подшагами (не перепрыгивать барьеры) ---
@@ -448,74 +589,87 @@ def simulate_poc(
                 still = still & ok
             blocked = alive & moving & (dist > 0.0) & ~still
             if blocked.any():
-                heading = np.where(blocked, rng.uniform(-math.pi, math.pi, n_particles), heading)
+                # Столкновение с барьером — немедленный перевыбор поведения;
+                # позиция не «прыгает», случайного разворота нет.
+                resample_behaviors(np.flatnonzero(blocked), k - 1)
+
+        if has_bt:
+            done = np.flatnonzero(alive & (beh == BACKTRACK) & (bt_idx >= 0))
+            if done.size:
+                bi = bt_idx[done]
+                d = np.hypot(trail_x[done, bi] - x[done], trail_y[done, bi] - y[done])
+                bt_idx[done[d <= max(0.15 * step, 1.0)]] -= 1
+            trail_x[:, k] = x
+            trail_y[:, k] = y
 
         t += dt
 
         # --- 5. Срезы POC ---
         if k in step_to_times:
-            poc_raw = hist_poc()
-            poc_s = smooth_poc(poc_raw, sigma_cells)
-            inside = _cell_lookup(x, y, radius_m, step, n)[3] & alive
-            r_km = np.hypot(x[inside], y[inside]) / 1000.0
-            if r_km.size:
-                q50, q90, q99 = np.quantile(r_km, [0.5, 0.90, 0.99])
-            else:
-                q50 = q90 = q99 = 0.0
+            st = state_stats(moving)
+            poc_s = finalize_poc(st["raw"])
             areas = region_areas(poc_s, cell_area_km2)
             for tt in step_to_times[k]:
                 recorded.append({
                     "t_h": round(float(tt), 3),
-                    "r50_km": round(float(q50), 3),
-                    "r90_km": round(float(q90), 3),
-                    "r99_km": round(float(q99), 3),
+                    "r50_km": round(st["q50"], 3),
+                    "r90_km": round(st["q90"], 3),
+                    "r99_km": round(st["q99"], 3),
                     "area50_km2": round(areas[0.5], 3),
                     "area90_km2": round(areas[0.9], 3),
                     "area99_km2": round(areas[0.99], 3),
-                    "mean_R": round(float(R.mean()), 4),
-                    "mean_G": round(float(G.mean()), 4),
-                    "moving_share": round(float(moving.mean()), 4),
+                    "poc_mass": round(st["poc_mass"], 5),
+                    "settlement_mass": round(st["settlement_mass"], 5),
+                    "start_settlement_mass": round(st["start_settlement_mass"], 5),
+                    "outside_grid_mass": round(st["outside_grid_mass"], 5),
+                    "edge_mass": round(st["edge_mass"], 5),
+                    "mean_R": round(st["mean_R"], 4),
+                    "mean_G": round(st["mean_G"], 4),
+                    "R_zero_share": round(st["R_zero_share"], 4),
+                    "mean_awake_h": round(st["mean_awake_h"], 2),
+                    "moving_share": round(st["moving_share"], 4),
                 })
                 recorded_pocs.append(poc_s.copy())
 
-    # --- Итоговые метрики ---
-    poc_raw = hist_poc()
-    poc_s = smooth_poc(poc_raw, sigma_cells)
-    rr, cc, flat_end, inside_end = _cell_lookup(x, y, radius_m, step, n)
-    inside_end = inside_end & alive
-    r_km = np.hypot(x[inside_end], y[inside_end]) / 1000.0
-    if r_km.size:
-        q50, q90, q99 = np.quantile(r_km, [0.5, 0.90, 0.99])
-    else:
-        q50 = q90 = q99 = 0.0
+    # --- Итоговые метрики (те же правила учёта массы, что и в срезах) ---
+    st_end = state_stats(moving)
+    poc_raw = st_end["raw"]
+    poc_s = finalize_poc(poc_raw)
     areas = region_areas(poc_s, cell_area_km2)
-    # масса частиц на краю квадрата (кандидат на авто-расширение)
-    alive_n = int(alive.sum())
-    on_edge = inside_end & ((rr == 0) | (rr == n - 1) | (cc == 0) | (cc == n - 1))
-    edge_mass = float(on_edge.sum() / max(alive_n, 1))
-    settlement_mass = float((~alive).sum() / n_particles)
-    beh_counts = {BEHAVIOR_NAMES[b]: round(float((beh == b).mean()), 4) for b in range(len(BEHAVIOR_NAMES)) if np.any(beh == b)}
+    alive_n = st_end["n_alive"]
+    if alive_n:
+        beh_src = alive
+    else:
+        beh_src = np.ones(n_particles, dtype=bool)
+    beh_counts = {
+        BEHAVIOR_NAMES[b]: round(float((beh[beh_src] == b).mean()), 4)
+        for b in range(len(BEHAVIOR_NAMES)) if np.any(beh[beh_src] == b)
+    }
 
     night_at_T = daylight is not None and (not sun.is_daytime(horizon_h, daylight))
-    moving_at_T = 0.0 if (day_only and night_at_T) else float(moving.mean())
+    moving_at_T = 0.0 if (day_only and night_at_T) else float(st_end["moving_share"])
     metrics = {
         "n_particles": int(n_particles),
-        "particles_in_grid": round(float(inside_end.sum() / max(alive_n, 1)), 5),
-        "edge_mass": round(edge_mass, 5),
-        "settlement_mass": round(settlement_mass, 5),
+        "particles_in_grid": round(st_end["particles_in_grid"], 5),
+        "poc_mass": round(st_end["poc_mass"], 5),
+        "poc_map_mass": round(float(poc_s.sum()), 5),
+        "edge_mass": round(st_end["edge_mass"], 5),
+        "settlement_mass": round(st_end["settlement_mass"], 5),
+        "start_settlement_mass": round(st_end["start_settlement_mass"], 5),
+        "outside_grid_mass": round(st_end["outside_grid_mass"], 5),
         "absorbed_particles": int(n_particles - alive_n),
-        "r50_km": round(float(q50), 3),
-        "r90_km": round(float(q90), 3),
-        "r99_km": round(float(q99), 3),
-        "mean_r_km": round(float(r_km.mean()) if r_km.size else 0.0, 3),
+        "r50_km": round(st_end["q50"], 3),
+        "r90_km": round(st_end["q90"], 3),
+        "r99_km": round(st_end["q99"], 3),
+        "mean_r_km": round(st_end["mean_r_km"], 3),
         "area50_km2": round(areas[0.5], 3),
         "area90_km2": round(areas[0.9], 3),
         "area99_km2": round(areas[0.99], 3),
         "area90_eff_km": round(math.sqrt(areas[0.9] / math.pi), 3),
-        "mean_R": round(float(R.mean()), 4),
-        "mean_G": round(float(G.mean()), 4),
-        "R_zero_share": round(float((R <= 1e-9).mean()), 4),
-        "mean_awake_h": round(float(awake.mean()), 2),
+        "mean_R": round(st_end["mean_R"], 4),
+        "mean_G": round(st_end["mean_G"], 4),
+        "R_zero_share": round(st_end["R_zero_share"], 4),
+        "mean_awake_h": round(st_end["mean_awake_h"], 2),
         "moving_share_at_T": round(moving_at_T, 4),
         "behaviors": beh_counts,
     }
@@ -531,4 +685,5 @@ def simulate_poc(
         "steps": n_steps,
         "seed": int(seed),
         "behavior_weights": [round(float(w), 4) for w in weights],
+        "decision_interval_h": float(decision_interval_h),
     }

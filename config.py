@@ -3,14 +3,34 @@
 Коэффициенты движения — в movement.py, физика усталости — в fatigue.py,
 ядро симуляции частиц — в simulate.py.
 """
+import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 CACHE_DIR = BASE_DIR / "cache"
+DATA_DIR = BASE_DIR / "data"       # постоянное хранилище аккаунтов и сохранённых расчётов
 
 for _sub in ("landcover", "dem", "osm", "overlays", "grids", "weather"):
     (CACHE_DIR / _sub).mkdir(parents=True, exist_ok=True)
+for _sub in ("", "runs"):
+    (DATA_DIR / _sub).mkdir(parents=True, exist_ok=True)
+
+# --- Стартовый (демонстрационный) аккаунт ---
+# Создаётся один раз при инициализации пустой БД; существующие данные не перезаписывает.
+DEMO_USERNAME = os.environ.get("SUPERMAPA_DEMO_USER", "demo").strip()
+DEMO_PASSWORD = os.environ.get("SUPERMAPA_DEMO_PASSWORD", "demo12345")
+DEMO_SHOW_HINT = os.environ.get("SUPERMAPA_DEMO_HINT", "1").lower() not in ("0", "false", "no", "off")
+DEMO_SETTINGS = {
+    "radius": "15", "gridsize": "512",
+    "showSurface": True, "showOsm": True, "showPoc": True,
+    "opacity": "100", "pocOpacity": "95", "pocContoursOnly": True,
+    "tHours": "24", "reachMode": "day_only", "startDatetime": "", "tzOffset": "3",
+    "weatherMode": "auto", "nParticles": "12000", "pocSigma": "2.0",
+    "wTemp": "10", "wWind": "0", "wPrecip": "0", "wSnow": "0",
+    "pAge": "40", "pSex": "m", "pMass": "75", "pHeight": "1.75",
+    "pActivity": "5", "pPack": "5", "pHealth": "none", "pProtection": False,
+}
 
 # --- ESA WorldCover 10 м через WMS Terrascope ---
 WORLDCOVER_WMS = "https://titiler.terrascope.be/wms"
@@ -126,7 +146,7 @@ DEFAULT_TZ_OFFSET_H = 3.0       # Коми/Москва (UTC+3); дата-вре
 MAX_REACH_GRID = 1024
 MIN_PARTICLES = 500
 MAX_PARTICLES = 20000
-DEFAULT_PARTICLES = 6000
+DEFAULT_PARTICLES = 12000
 EDGE_MASS_EXPAND = 0.005        # доля частиц на краю квадрата -> авто-расширение радиуса
 
 ATTRIBUTION = (

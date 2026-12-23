@@ -22,16 +22,12 @@ def _cache_dirs(tmp_path):
 
 def _fake_layers(lat, lon, radius_km, n, *, known=True, settlement_mask=None):
     if settlement_mask is None:
-        frac = np.zeros((1, n, n), np.float16)
-        frac[0] = 1.0
-        class_ids = np.array([50], np.uint16)
-        classes = np.full((n, n), 50, dtype=np.uint8)
-    else:
-        # 50 — застройка, 30 — луг/дикая природа
-        wc = np.asarray(settlement_mask, dtype=np.float16)
-        frac = np.stack([1.0 - wc, wc], axis=0).astype(np.float16)
-        class_ids = np.array([30, 50], np.uint16)
-        classes = np.where(settlement_mask, 50, 30).astype(np.uint8)
+        settlement_mask = np.zeros((n, n), bool)
+    # 50 — застройка, 30 — луг/дикая природа
+    wc = np.asarray(settlement_mask, dtype=np.float16)
+    frac = np.stack([np.float16(1.0) - wc, wc], axis=0).astype(np.float16)
+    class_ids = np.array([30, 50], np.uint16)
+    classes = np.where(settlement_mask, 50, 30).astype(np.uint8)
     bbox = app.grid.bbox_from_center(lat, lon, radius_km)
     return {
         "key": f"test-{radius_km:g}-{n}",
@@ -64,7 +60,8 @@ async def _fake_surface(lat, lon, radius_km, n):
     }
 
 
-def _patch_api(monkeypatch, tmp_path, *, known=True, grid_calls=None, settlement_ring=False):
+def _patch_api(monkeypatch, tmp_path, *, known=True, grid_calls=None, settlement_ring=False,
+               settlement_start=False):
     _cache_dirs(tmp_path)
     monkeypatch.setattr(app.config, "CACHE_DIR", tmp_path)
 
@@ -76,6 +73,10 @@ def _patch_api(monkeypatch, tmp_path, *, known=True, grid_calls=None, settlement
             mask = np.ones((n, n), bool)
             c = n // 2
             mask[c - 3:c + 4, c - 3:c + 4] = False  # дикая природа вокруг старта
+        elif settlement_start:
+            mask = np.zeros((n, n), bool)
+            c = n // 2
+            mask[c - 2:c + 3, c - 2:c + 3] = True  # городок вокруг старта
         return _fake_layers(lat, lon, radius_km, n, known=known, settlement_mask=mask)
 
     async def fake_osm(_bbox):
@@ -110,9 +111,10 @@ def test_api_simulate_autoexpand_and_contract(monkeypatch, tmp_path):
         assert d["weather"]["source"] == "neutral"
         assert d["profile"]["p_lim_base_w"] > 0
         assert d["warnings"]["critical"] == []
-        assert d["warnings"]["start_in_settlement"] is True  # весь тестовый квадрат — класс 50
+        assert d["warnings"]["start_in_settlement"] is False
         assert d["warnings"]["assumptions"]
         assert d["metrics"]["settlement_mass"] == 0.0
+        assert d["metrics"]["start_settlement_mass"] == 0.0
         assert d["overlay"]["contour_data_url"].startswith("data:image/png;base64,")
         assert d["snapshots"][-1]["contour_data_url"].startswith("data:image/png;base64,")
         assert d["overlay"]["extent"] == d["grid"]["extent"]
@@ -193,6 +195,26 @@ def test_api_simulate_settlement_absorbs_outside_start(monkeypatch, tmp_path):
         assert m["settlement_mass"] > 0.5
         assert m["absorbed_particles"] > 0
         assert any("Все частицы вошли в жилые зоны" in c for c in d["warnings"]["critical"])
+
+
+def test_api_simulate_start_in_settlement_excluded_from_poc(monkeypatch, tmp_path):
+    """Старт в застройке: из неё можно выйти, но её клетки исключены из POC."""
+    _patch_api(monkeypatch, tmp_path, settlement_start=True)
+    with TestClient(app.app) as client:
+        r = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 10.0, "n": 64,
+            "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+            "auto_expand": False, "behavior_weights": [0, 0, 0, 1, 0, 0, 0],
+        })
+        assert r.status_code == 200, r.text
+        d = r.json()
+        m = d["metrics"]
+        assert d["warnings"]["start_in_settlement"] is True
+        assert m["start_settlement_mass"] == pytest.approx(1.0, abs=1e-3)
+        assert m["settlement_mass"] == 0.0
+        assert m["r99_km"] == 0.0
+        assert any("стартовой застройке" in c for c in d["warnings"]["critical"])
+        assert any("start_settlement_mass" in a for a in d["warnings"]["assumptions"])
 
 
 def test_api_simulate_degradation_and_weather_fallback(monkeypatch, tmp_path):
