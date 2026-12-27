@@ -11,6 +11,7 @@ from PIL import Image
 import app
 import config
 import grid
+import simulate
 import sources
 
 
@@ -102,8 +103,12 @@ def test_api_simulate_autoexpand_and_contract(monkeypatch, tmp_path):
         assert d["status"] == "ok"
         assert d["expanded"] is True
         assert d["params"]["radius_km"] == pytest.approx(8.0)
+        assert d["params"]["requested_radius_km"] == pytest.approx(1.0)
         assert [run["radius_km"] for run in d["runs"]] == [1.0, 2.0, 4.0, 8.0]
         assert d["runs"][-1]["edge_reached"] is False
+        assert grid_calls == [(1.0, 64), (2.0, 64), (4.0, 64), (8.0, 64)]
+        assert any("автоматически расширена с 1 до 8" in a for a in d["warnings"]["assumptions"])
+        assert "удваивается" in d["model"]["radius_algorithm"]
         m = d["metrics"]
         assert 3.5 < m["r99_km"] < 6.5  # 1 ч по ровному покрытию ≈5 км
         assert m["area50_km2"] > 0 and m["area90_km2"] >= m["area50_km2"]
@@ -111,10 +116,20 @@ def test_api_simulate_autoexpand_and_contract(monkeypatch, tmp_path):
         assert d["weather"]["source"] == "neutral"
         assert d["profile"]["p_lim_base_w"] > 0
         assert d["warnings"]["critical"] == []
+        assert any("DEM" in a and "груб" in a for a in d["warnings"]["assumptions"])
+        assert any("45°" in a for a in d["warnings"]["assumptions"])
         assert d["warnings"]["start_in_settlement"] is False
         assert d["warnings"]["assumptions"]
         assert d["metrics"]["settlement_mass"] == 0.0
         assert d["metrics"]["start_settlement_mass"] == 0.0
+        assert d["metrics"]["poc_mass"] == pytest.approx(1.0, abs=1e-4)
+        total_mass = (
+            d["metrics"]["poc_mass"] + d["metrics"]["settlement_mass"]
+            + d["metrics"]["start_settlement_mass"] + d["metrics"]["outside_grid_mass"]
+        )
+        assert total_mass == pytest.approx(1.0, abs=1e-4)
+        assert d["params"]["decision_interval_h"] == pytest.approx(3.0)
+        assert "взрослый хайкер" in d["model"]["behavior_model"]
         assert d["overlay"]["contour_data_url"].startswith("data:image/png;base64,")
         assert d["snapshots"][-1]["contour_data_url"].startswith("data:image/png;base64,")
         assert d["overlay"]["extent"] == d["grid"]["extent"]
@@ -148,6 +163,27 @@ def test_api_simulate_autoexpand_and_contract(monkeypatch, tmp_path):
         assert md["profile"]["weather_protection"] is True
         assert md["params"]["seed"] == 1
 
+        # режим гипотез: смесь пользовательских PMF поведения
+        hyp_resp = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "radius_km": 30.0, "n": 64,
+            "n_particles": 500, "seed": 2, "weather_mode": "neutral",
+            "decision_interval_h": 0.0, "sigma_cells": 0.0,
+            "hypotheses": [
+                {"name": "на восток", "weight": 1, "behavior_weights": [0, 0, 1, 0, 0, 0, 0]},
+                {"name": "стоять", "weight": 1, "behavior_weights": [0, 0, 0, 1, 0, 0, 0]},
+            ],
+        })
+        assert hyp_resp.status_code == 200, hyp_resp.text
+        hd = hyp_resp.json()
+        assert [h["name"] for h in hd["hypotheses"]] == ["на восток", "стоять"]
+        assert [h["n_particles"] for h in hd["hypotheses"]] == [250, 250]
+        assert hd["hypotheses"][0]["weight"] == pytest.approx(0.5)
+        assert hd["metrics"]["behaviors"] == {"direction": 0.5, "stay": 0.5}
+        assert hd["model"]["behavior_model"].startswith("режим гипотез")
+        assert any("Режим гипотез" in a for a in hd["warnings"]["assumptions"])
+        hm = hd["metrics"]
+        assert hm["poc_mass"] + hm["settlement_mass"] + hm["start_settlement_mass"] + hm["outside_grid_mass"] == pytest.approx(1.0, abs=1e-4)
+
         # валидация
         bad = client.post("/api/simulate", json={"lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 32})
         assert bad.status_code == 422
@@ -157,12 +193,45 @@ def test_api_simulate_autoexpand_and_contract(monkeypatch, tmp_path):
         assert client.post("/api/simulate", json={"lat": 61.67, "lon": 50.82, "weather_mode": "foo"}).status_code == 422
         assert client.post("/api/simulate", json={"lat": 61.67, "lon": 50.82, "behavior_weights": [1, 1]}).status_code == 422
         assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 64, "n_particles": 500,
+            "hypotheses": [],
+        }).status_code == 422
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 64, "n_particles": 500,
+            "behavior_weights": [1, 0, 0, 0, 0, 0, 0],
+            "hypotheses": [{"name": "a", "weight": 1, "behavior_weights": [1, 0, 0, 0, 0, 0, 0]}],
+        }).status_code == 422
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 64, "n_particles": 500,
+            "hypotheses": [{"name": "a", "weight": 0, "behavior_weights": [1, 0, 0, 0, 0, 0, 0]}],
+        }).status_code == 422
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 64, "n_particles": 500,
+            "hypotheses": [{"name": " ", "weight": 1, "behavior_weights": [1, 0, 0, 0, 0, 0, 0]}],
+        }).status_code == 422
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 64, "n_particles": 500,
+            "hypotheses": [{"name": "a", "weight": 1, "behavior_weights": [1, 0, 0, 0, 0, 0]}],
+        }).status_code == 422
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.0, "n": 64, "n_particles": 500,
+            "hypotheses": [{"name": f"h{i}", "weight": 1, "behavior_weights": [1, 0, 0, 0, 0, 0, 0]} for i in range(9)],
+        }).status_code == 422
+        assert client.post("/api/simulate", json={
             "lat": 61.67, "lon": 50.82, "t_hours": 2.0, "snapshot_hours": [3.0],
         }).status_code == 422
         assert client.post("/api/simulate", json={
             "lat": 61.67, "lon": 50.82, "profile": {"age": 5},
         }).status_code == 422
+        bad_age = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "profile": {"age": 19},
+        })
+        assert bad_age.status_code == 422 and "20…79" in bad_age.text
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "profile": {"age": 80},
+        }).status_code == 422
         assert client.post("/api/simulate", json={"lat": 61.67, "lon": 50.82, "n_particles": 10}).status_code == 422
+        assert client.post("/api/simulate", json={"lat": 61.67, "lon": 50.82, "n_particles": 100001}).status_code == 422
 
         # R ≥ 60 км принудительно поднимает сетку до 1024; R > 120 отклоняется.
         large = client.post("/api/simulate", json={
@@ -177,6 +246,11 @@ def test_api_simulate_autoexpand_and_contract(monkeypatch, tmp_path):
         assert grid_calls[-1] == (120.0, 1024)
         too_far = client.post("/api/simulate", json={"lat": 61.67, "lon": 50.82, "radius_km": 121.0})
         assert too_far.status_code == 422
+
+        # Сетка до 2048 (v0.10): 2048 принимается, 2049 отклоняется.
+        assert app.SimulateRequest(lat=61.67, lon=50.82, n=2048).n == 2048
+        with pytest.raises(Exception):
+            app.SimulateRequest(lat=61.67, lon=50.82, n=2049)
 
 
 def test_api_simulate_settlement_absorbs_outside_start(monkeypatch, tmp_path):
@@ -235,8 +309,49 @@ def test_api_simulate_degradation_and_weather_fallback(monkeypatch, tmp_path):
         d = r.json()
         assert d["weather"]["source"] == "neutral"
         assert any("Open-Meteo" in a for a in d["warnings"]["assumptions"])
+        assert any("Open-Meteo недоступна" in c for c in d["warnings"]["critical"])
         assert any("Покров WorldCover недоступен" in c for c in d["warnings"]["critical"])
         assert d["grid"]["daylight_intervals_h"]
+        # v0.9: часовой пояс виден и проверяем (наивная дата 10:00 в UTC+3 = 07:00 UTC).
+        assert d["params"]["start_datetime"] == "2026-12-21T10:00:00+03:00"
+        assert d["params"]["start_utc"] == "2026-12-21T07:00:00+00:00"
+        assert d["params"]["tz_offset_effective_h"] == pytest.approx(3.0)
+        assert any("всемирное время" in a and "07:00" in a for a in d["warnings"]["assumptions"])
+
+
+def test_api_simulate_partial_weather_warning(monkeypatch, tmp_path):
+    """v0.9: пропуски в ответе Open-Meteo заполняются, но дают предупреждение в API."""
+    _patch_api(monkeypatch, tmp_path)
+    payload = {"hourly": {
+        "time": ["2026-12-21T07:00", "2026-12-21T08:00", "2026-12-21T09:00"],
+        "temperature_2m": [-5.0, None, -7.0],
+        "apparent_temperature": [-10.0, -11.0, -12.0],
+        "precipitation": [0.0, 0.2, None],
+        "snowfall": [0.0, 0.0, 0.0],
+        "snow_depth": [0.1, 0.1, 0.1],
+        "wind_speed_10m": [5.0, 5.0, 5.0],
+        "cloud_cover": [100, 100, 100],
+        "relative_humidity_2m": [80, 80, 80],
+        "weather_code": [71, 71, 71],
+    }}
+
+    async def fake_fetch(_lat, _lon, _sd, _ed, api):
+        return payload, api
+
+    monkeypatch.setattr(app.weather_mod, "_fetch_openmeteo", fake_fetch)
+    with TestClient(app.app) as client:
+        r = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 1.5, "radius_km": 40.0, "n": 64,
+            "n_particles": 500, "weather_mode": "auto",
+            "start_datetime": "2026-12-21T10:00", "tz_offset_h": 3,
+        })
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["weather"]["source"] == "open-meteo"
+        assert "temperature_2m×1" in d["weather"]["missing_note"]
+        assert "precipitation×1" in d["weather"]["missing_note"]
+        assert any("Погода неполная" in c and "temperature_2m" in c
+                   for c in d["warnings"]["critical"])
 
 
 def test_api_simulate_surface_fallback_from_grid(monkeypatch, tmp_path):
@@ -263,6 +378,65 @@ def test_api_simulate_surface_fallback_from_grid(monkeypatch, tmp_path):
              [fbd["overlay"]["extent"][1][0], fbd["overlay"]["extent"][1][1]]],
         )
         assert (tmp_path / "overlays" / f"{fb_key}.png").exists()
+
+
+def test_api_simulate_edge_warning_without_auto_expand(monkeypatch, tmp_path):
+    """auto_expand=False: край квадрата — предупреждение, радиус не удваивается."""
+    grid_calls = []
+    _patch_api(monkeypatch, tmp_path, grid_calls=grid_calls)
+    with TestClient(app.app) as client:
+        r = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 4.0, "radius_km": 2.0, "n": 64,
+            "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+            "auto_expand": False,
+            "behavior_weights": [0, 0, 1, 0, 0, 0, 0],
+        })
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["expanded"] is False
+        assert d["params"]["radius_km"] == 2.0
+        # Ровно один расчёт, несмотря на частицы на краю.
+        assert len(grid_calls) == 1
+        assert len(d["runs"]) == 1 and d["runs"][0]["edge_reached"] is True
+        assert any("Край области" in c for c in d["warnings"]["critical"])
+        assert not any("автоматически расширена" in a for a in d["warnings"]["assumptions"])
+
+        # Достаточный запрошенный R сохраняется как есть (без сужения и без расширения).
+        d2 = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 10.0, "n": 64,
+            "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+        }).json()
+        assert d2["expanded"] is False
+        assert d2["params"]["radius_km"] == 10.0
+        assert len(d2["runs"]) == 1
+
+
+def test_api_simulate_tz_precedence_and_iso_offset(monkeypatch, tmp_path):
+    """v0.9: ISO-дата со смещением сохраняет свой пояс; наивная — пояс tz_offset_h."""
+    _patch_api(monkeypatch, tmp_path)
+    with TestClient(app.app) as client:
+        explicit = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 10.0, "n": 64,
+            "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+            "start_datetime": "2026-12-21T10:00:00+00:00", "tz_offset_h": 3,
+        })
+        assert explicit.status_code == 200, explicit.text
+        ed = explicit.json()
+        assert ed["params"]["start_utc"] == "2026-12-21T10:00:00+00:00"
+        assert ed["params"]["tz_offset_effective_h"] == pytest.approx(0.0)
+        assert any("приоритет над tz_offset_h=3" in a for a in ed["warnings"]["assumptions"])
+        # наивная дата: 10:00 в UTC+3 -> 07:00 UTC
+        naive = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 10.0, "n": 64,
+            "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+            "start_datetime": "2026-12-21T10:00", "tz_offset_h": 3,
+        }).json()
+        assert naive["params"]["start_utc"] == "2026-12-21T07:00:00+00:00"
+        assert naive["params"]["tz_offset_effective_h"] == pytest.approx(3.0)
+        # вне диапазона пояса — 422
+        assert client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "tz_offset_h": 15,
+        }).status_code == 422
 
 
 def test_api_osm_partial_warnings(monkeypatch):
@@ -345,3 +519,18 @@ def test_api_landcover_overlay_extent_cache_and_error(monkeypatch, tmp_path):
         bad_key = app._landcover_overlay_key(61.67, 50.82, 40.0, 512)
         assert not (tmp_path / "overlays" / f"{bad_key}.png").exists()
         assert not list((tmp_path / "landcover").glob(f"bbox_{bad_key}_*"))
+
+
+def test_api_default_dt_h_used_when_missing(monkeypatch, tmp_path):
+    """Если dt_h не передан, API использует шаг интегрирования по умолчанию."""
+    _patch_api(monkeypatch, tmp_path)
+    with TestClient(app.app) as client:
+        r = client.post("/api/simulate", json={
+            "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 1.0, "n": 64,
+            "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+            "auto_expand": False,
+        })
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["params"]["dt_h"] == pytest.approx(simulate.DEFAULT_DT_H, abs=1e-5)
+        assert d["params"]["steps"] == 6

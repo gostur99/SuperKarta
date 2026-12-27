@@ -3,282 +3,438 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>СуперКарта — прототип</title>
+  <meta name="theme-color" content="#0b1220">
+  <title>СуперКарта — вероятностный поиск</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
-  <link rel="stylesheet" href="/static/style.css?v=9">
+  <link rel="stylesheet" href="/static/style.css?v=13">
 </head>
 <body>
-  <div id="map"></div>
+  <div id="map" aria-label="Карта района поиска"></div>
 
-  <aside id="panel">
-    <h1>СуперКарта</h1>
-    <p class="sub">Прототип: карта поверхностей и вероятностная карта (POC)</p>
+  <div class="map-toolbar" role="toolbar" aria-label="Управление картой">
+    <button id="zoomInBtn" class="map-btn" type="button" aria-label="Приблизить карту" title="Приблизить">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <button id="zoomOutBtn" class="map-btn" type="button" aria-label="Отдалить карту" title="Отдалить">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+    </button>
+    <button id="layersToggle" class="map-btn map-btn-label" type="button" aria-expanded="false" aria-controls="layersPopover" title="Слои карты">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg>
+      <span>Слои</span>
+    </button>
+  </div>
 
-    <section id="accountBox">
-      <div id="accountGuest">
-        <div class="row">
-          <label>Логин
-            <input id="authUser" type="text" autocomplete="username" maxlength="32" placeholder="например, ivan">
-          </label>
-          <label>Пароль
-            <input id="authPass" type="password" autocomplete="current-password" maxlength="200">
-          </label>
-        </div>
-        <div class="row">
-          <button id="loginBtn" class="compact">Войти</button>
-          <button id="registerBtn" class="secondary compact">Регистрация</button>
-        </div>
-        <div id="authStatus" class="small"></div>
-        <p id="demoHint" class="small" style="display:none"></p>
-        <p class="small">Без входа расчёты работают как раньше, но не сохраняются в истории.</p>
-      </div>
-      <div id="accountUser" style="display:none">
-        <div class="account-head">
-          <span>Личный кабинет: <b id="accountName"></b></span>
-          <button id="logoutBtn" class="link-btn">Выйти</button>
-        </div>
-        <p class="small">Каждый расчёт автоматически сохраняется в истории вместе с параметрами и PNG-файлами.</p>
-        <div class="row">
-          <button id="saveSettingsBtn" class="secondary compact">Сохранить настройки формы</button>
-        </div>
-        <div id="accountStatus" class="small"></div>
-        <details id="passwordDetails">
-          <summary>Сменить пароль</summary>
-          <div class="row">
-            <label>Текущий пароль
-              <input id="oldPass" type="password" autocomplete="current-password">
-            </label>
-            <label>Новый пароль
-              <input id="newPass" type="password" autocomplete="new-password">
-            </label>
-          </div>
-          <button id="changePassBtn" class="secondary compact">Сменить пароль</button>
-        </details>
-      </div>
-    </section>
-
-    <div class="row">
-      <label>R — полусторона квадрата, км
-        <select id="radius">
-          <option value="5">5</option>
-          <option value="10">10</option>
-          <option value="15" selected>15</option>
-          <option value="25">25</option>
-          <option value="40">40</option>
-          <option value="60">60</option>
-          <option value="80">80</option>
-          <option value="100">100</option>
-          <option value="120">120</option>
-        </select>
-      </label>
-      <label>Сетка
-        <select id="gridsize">
-          <option value="256">256</option>
-          <option value="512" selected>512</option>
-          <option value="1024">1024</option>
-        </select>
-      </label>
+  <aside id="layersPopover" class="layers-popover" hidden aria-label="Слои карты">
+    <div class="popover-head">
+      <strong>Слои карты</strong>
+      <button id="layersCloseBtn" class="icon-btn" type="button" aria-label="Закрыть панель слоёв">×</button>
     </div>
-    <p class="small">Сетка для расчёта: при R ≥ 60 км автоматически 1024 (шаг ≤ 234 м).</p>
 
-    <div class="coords" id="coords">Кликните по карте, чтобы выбрать точку</div>
-    <div class="layer-controls">
-      <div class="layer-checks">
-        <label><input type="checkbox" id="showSurface" checked> Классы</label>
-        <label><input type="checkbox" id="showOsm" checked> OSM</label>
-        <label><input type="checkbox" id="showPoc" checked> POC</label>
+    <div class="popover-section">
+      <span class="section-label">Базовая карта</span>
+      <div class="segmented" role="group" aria-label="Базовая карта">
+        <label><input type="radio" name="baseLayer" id="baseOsm" checked><span>OSM</span></label>
+        <label><input type="radio" name="baseLayer" id="baseTopo"><span>OpenTopoMap</span></label>
       </div>
+    </div>
+
+    <div class="popover-section">
+      <span class="section-label">Отображение</span>
+      <label class="switch-row"><span>Классы поверхности</span><input type="checkbox" id="showSurface" checked><span class="switch" aria-hidden="true"></span></label>
+      <label class="switch-row"><span>Линии OSM</span><input type="checkbox" id="showOsm" checked><span class="switch" aria-hidden="true"></span></label>
+      <label class="switch-row"><span>POC</span><input type="checkbox" id="showPoc" checked><span class="switch" aria-hidden="true"></span></label>
+      <label class="check-line"><input type="checkbox" id="pocContoursOnly"> POC только контуры (без заливки)</label>
+    </div>
+
+    <div class="popover-section">
       <label class="opacity">Прозрачность классов <span id="opacityVal">100%</span>
         <input type="range" id="opacity" min="0" max="100" value="100">
       </label>
       <label class="opacity">Прозрачность POC <span id="pocOpacityVal">95%</span>
         <input type="range" id="pocOpacity" min="0" max="100" value="95">
       </label>
-      <label class="check-line"><input type="checkbox" id="pocContoursOnly" checked> POC только контуры (без заливки)</label>
     </div>
-    <button id="run" disabled>Анализировать</button>
-    <div id="status" class="status">Готово к работе</div>
 
-    <div id="warnings"></div>
+    <div class="popover-section">
+      <span class="section-label">Классы поверхности</span>
+      <div class="legend" id="legend"></div>
+    </div>
+  </aside>
 
-    <section id="reachBox">
-      <h2>Вероятностная карта (POC)</h2>
-      <div class="row">
-        <label>Время T, ч
-          <input id="tHours" type="number" min="0.5" max="48" step="0.5" value="24">
-        </label>
-        <label>Режим суток
-          <select id="reachMode">
-            <option value="day_only" selected>только днём</option>
-            <option value="round_the_clock">круглосуточно</option>
-          </select>
-        </label>
-      </div>
-      <div class="row">
-        <label>Дата и время старта
-          <input id="startDatetime" type="datetime-local">
-        </label>
-        <label>Пояс UTC, ч
-          <input id="tzOffset" type="number" min="-14" max="14" step="0.5" value="3">
-        </label>
-      </div>
-      <div class="row">
-        <label>Погода
-          <select id="weatherMode">
-            <option value="auto" selected>авто (Open-Meteo)</option>
-            <option value="manual">вручную</option>
-            <option value="neutral">нейтральная</option>
-          </select>
-        </label>
-        <label>Частиц
-          <select id="nParticles">
-            <option value="3000">3000</option>
-            <option value="6000">6000</option>
-            <option value="12000" selected>12000</option>
-            <option value="20000">20000</option>
-          </select>
-        </label>
-      </div>
-      <div class="row">
-        <label>Сглаживание POC, клетки
-          <input id="pocSigma" type="number" min="0.5" max="5" step="0.5" value="2.0">
-        </label>
-        <label>Перевыбор поведения, ч
-          <input id="decisionInterval" type="number" min="0" max="48" step="0.5" value="3">
-        </label>
-      </div>
-      <div id="manualWeather" class="row" style="display:none">
-        <label>Температура, °C
-          <input id="wTemp" type="number" step="1" value="10">
-        </label>
-        <label>Ветер, км/ч
-          <input id="wWind" type="number" min="0" step="1" value="0">
-        </label>
-      </div>
-      <div id="manualWeather2" class="row" style="display:none">
-        <label>Осадки, мм/ч
-          <input id="wPrecip" type="number" min="0" step="0.1" value="0">
-        </label>
-        <label>Снег, м
-          <input id="wSnow" type="number" min="0" step="0.05" value="0">
-        </label>
-      </div>
-      <details id="profileDetails">
-        <summary>Профиль потерявшегося</summary>
-        <div class="row">
-          <label>Возраст
-            <input id="pAge" type="number" min="10" max="100" step="1" value="40">
-          </label>
-          <label>Пол
-            <select id="pSex">
-              <option value="m" selected>мужской</option>
-              <option value="f">женский</option>
-            </select>
-          </label>
+  <aside id="panel" aria-label="Панель управления расчётом">
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="m15.2 8.8-1.9 4.5-4.5 1.9 1.9-4.5 4.5-1.9Z"/></svg>
         </div>
-        <div class="row">
-          <label>Масса, кг
-            <input id="pMass" type="number" min="25" max="250" step="1" value="75">
-          </label>
-          <label>Рост, м
-            <input id="pHeight" type="number" min="1" max="2.5" step="0.01" value="1.75">
-          </label>
+        <div class="brand-text">
+          <h1>СуперКарта</h1>
+          <p class="sub">Вероятностный поиск · POC</p>
         </div>
-        <div class="row">
-          <label>Подготовка (PAR 0–10)
-            <input id="pActivity" type="number" min="0" max="10" step="1" value="5">
-          </label>
-          <label>Груз, кг
-            <input id="pPack" type="number" min="0" max="80" step="1" value="5">
-          </label>
-        </div>
-        <div class="row">
-          <label>Здоровье
-            <select id="pHealth">
-              <option value="none" selected>без ограничений</option>
-              <option value="heart">сердце/сосуды</option>
-              <option value="lungs">лёгкие</option>
-              <option value="chronic">хроническое</option>
-              <option value="frailty">слабость/пожилой</option>
-              <option value="mobility">подвижность</option>
-            </select>
-          </label>
-        </div>
-        <label class="small"><input id="pProtection" type="checkbox"> защита от непогоды (допущение)</label>
-      </details>
-      <p class="small">T ≤ 48 ч, R ≤ 120 км. Пустая дата — освещённость и ночь не учитываются. Погода одна на весь радиус; вода не моделируется.</p>
-      <button id="runPoc" class="secondary" disabled>Рассчитать POC</button>
-      <div id="pocLegend" class="poc-legend">
-        <div class="poc-legend-title">Легенда POC</div>
-        <div class="lg-row"><span class="lg-sw lg-50"></span><span><b>50 %</b> — ядро района поиска (красный)</span></div>
-        <div class="lg-row"><span class="lg-sw lg-90"></span><span><b>90 %</b> — основной район (оранжевый)</span></div>
-        <div class="lg-row"><span class="lg-sw lg-99"></span><span><b>99 %</b> — внешний контур (голубой)</span></div>
-        <div class="lg-row"><span class="lg-sw lg-radius"></span><span>радиус расчёта R (синий пунктир)</span></div>
-        <div class="lg-row"><span class="lg-sw lg-settle"></span><span>жилые зоны исключены из POC (включая стартовую; выйти из неё можно)</span></div>
-        <div class="small">Прозрачность классов и POC независимы; по умолчанию POC показывается только контурами, чтобы не закрывать карту.</div>
       </div>
-      <div id="reachStatus" class="status"></div>
-      <div id="reachWarnings"></div>
-      <div id="reachSummary"></div>
-      <details id="reachAssumptions">
-        <summary>Допущения и параметры расчёта</summary>
-        <div id="reachAssumptionList"></div>
-      </details>
-    </section>
+      <button id="accountChip" class="account-chip" type="button" title="Аккаунт и калибровка">
+        <span class="account-dot" aria-hidden="true"></span>
+        <span id="accountChipLabel">Войти</span>
+      </button>
+      <button id="sheetToggle" class="icon-btn sheet-toggle" type="button" aria-label="Развернуть панель" aria-expanded="false">
+        <span class="chevron" aria-hidden="true"></span>
+      </button>
+    </header>
 
-    <details id="calibrationDetails">
-      <summary>Калибровка модели (эксперт)</summary>
-      <p class="small">Меняйте параметры для новых расчётов. Значения применяются к активному профилю аккаунта и
-        сохраняются снимком в каждом расчёте; старые результаты не пересчитываются.</p>
-      <p class="small" id="calibrationGuestHint">Войдите в личный кабинет, чтобы сохранять активную калибровку и пресеты.</p>
-      <div id="calibrationGroups"></div>
-      <div class="row">
-        <button id="saveCalibrationBtn" class="compact">Применить к новым расчётам</button>
-        <button id="resetCalibrationBtn" class="secondary compact">Сброс</button>
-      </div>
-      <div id="calibrationStatus" class="small"></div>
-      <div class="preset-box">
-        <div class="row">
-          <label>Пресет
-            <select id="presetSelect"></select>
-          </label>
-        </div>
-        <div class="row">
-          <label>Название пресета
-            <input id="presetName" type="text" maxlength="80" placeholder="например, зима-тайга">
-          </label>
-        </div>
-        <div class="row">
-          <button id="savePresetBtn" class="secondary compact">Сохранить пресет</button>
-          <button id="applyPresetBtn" class="secondary compact">Активировать</button>
-          <button id="deletePresetBtn" class="secondary compact danger">Удалить</button>
-        </div>
-      </div>
-    </details>
+    <nav class="tabs" role="tablist" aria-label="Разделы">
+      <button id="tabCalc" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="calcPanel" data-tab-target="calc">Расчёт</button>
+      <button id="tabResult" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="reachBox" data-tab-target="result">Результат</button>
+      <button id="tabHistory" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="historyPanel" data-tab-target="history">История</button>
+      <button id="tabExpert" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="expertPanel" data-tab-target="expert">Эксперт</button>
+    </nav>
 
-    <section id="historyBox">
-      <h2>Мои расчёты</h2>
-      <div class="row">
-        <label>Поиск
-          <input id="historySearch" type="search" placeholder="название, заметка, координаты…">
-        </label>
-        <button id="historyRefresh" class="secondary compact" style="align-self:flex-end">Обновить</button>
-      </div>
-      <div id="historyList" class="history-list"></div>
-      <div id="historyStatus" class="small"></div>
-      <button id="rerunBtn" class="secondary" disabled>Пересчитать открытый расчёт текущей версией</button>
-    </section>
+    <div class="panel-body">
+      <section id="calcPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabCalc" data-tab-panel="calc">
+        <div class="tab-scroll">
+          <div class="stack">
+            <div class="card point-card">
+              <div class="point-head">
+                <div class="coords" id="coords">Кликните по карте, чтобы выбрать точку</div>
+                <button id="run" class="secondary compact" type="button" disabled title="Перезагрузить поверхности и OSM для выбранной точки">Обновить</button>
+              </div>
+              <div id="status" class="status" aria-live="polite">Готово к работе</div>
+            </div>
 
-    <div class="legend" id="legend"></div>
+            <div id="warnings"></div>
 
-    <details id="sources">
-      <summary>Источники и статусы</summary>
-      <div id="layers" class="layers"></div>
-      <p class="small" id="attribution"></p>
-    </details>
+            <div class="card">
+              <h3 class="section-title">Район и время</h3>
+              <div class="row">
+                <label>R — полусторона, км
+                  <select id="radius">
+                    <option value="5">5</option>
+                    <option value="10">10</option>
+                    <option value="15" selected>15</option>
+                    <option value="25">25</option>
+                    <option value="40">40</option>
+                    <option value="60">60</option>
+                    <option value="80">80</option>
+                    <option value="100">100</option>
+                    <option value="120">120</option>
+                  </select>
+                </label>
+                <label>Сетка
+                  <select id="gridsize">
+                    <option value="256">256</option>
+                    <option value="512" selected>512</option>
+                    <option value="1024">1024</option>
+                    <option value="2048">2048</option>
+                  </select>
+                </label>
+              </div>
+              <p class="small">При R ≥ 60 км сетка не меньше 1024 (шаг ≤ 234 м); можно выбрать 2048. Если частицы достигают края квадрата (доля больше 0.5%), радиус автоматически удваивается до лимита 120 км и расчёт повторяется; отключить это можно полем <code>auto_expand=false</code> в API.</p>
+              <div class="row">
+                <label>Время T, ч
+                  <input id="tHours" type="number" min="0.5" max="48" step="0.5" value="24">
+                </label>
+                <label>Режим суток
+                  <select id="reachMode">
+                    <option value="day_only" selected>только днём</option>
+                    <option value="round_the_clock">круглосуточно</option>
+                  </select>
+                </label>
+              </div>
+              <div class="row">
+                <label>Дата и время старта
+                  <input id="startDatetime" type="datetime-local" step="60" autocomplete="off"
+                    title="Дата и время начала поиска; пустое поле — без учёта освещённости">
+                </label>
+                <label>Пояс UTC, ч
+                  <input id="tzOffset" type="number" min="-14" max="14" step="0.5" value="3"
+                    title="Применяется к наивной дате; ISO-дата со смещением/Z сохраняет свой пояс (он показывается в результате)">
+                </label>
+              </div>
+              <p class="small">Пустая дата — освещённость и ночь не учитываются. Наивная дата из поля трактуется в поясе «Пояс UTC, ч» (по умолчанию UTC+3); ISO со смещением/Z сохраняет свой пояс.</p>
+            </div>
+
+            <div class="card">
+              <h3 class="section-title">Погода и расчёт</h3>
+              <div class="row">
+                <label>Погода
+                  <select id="weatherMode">
+                    <option value="auto" selected>авто (Open-Meteo)</option>
+                    <option value="manual">вручную</option>
+                    <option value="neutral">нейтральная</option>
+                  </select>
+                </label>
+                <label>Частиц
+                  <select id="nParticles">
+                    <option value="3000">3000</option>
+                    <option value="6000">6000</option>
+                    <option value="12000">12000</option>
+                    <option value="20000">20000</option>
+                    <option value="50000" selected>50000</option>
+                    <option value="100000">100000</option>
+                  </select>
+                </label>
+              </div>
+              <div id="manualWeather" class="row" style="display:none">
+                <label>Температура, °C
+                  <input id="wTemp" type="number" step="1" value="10">
+                </label>
+                <label>Ветер, км/ч
+                  <input id="wWind" type="number" min="0" step="1" value="0">
+                </label>
+              </div>
+              <div id="manualWeather2" class="row" style="display:none">
+                <label>Осадки, мм/ч
+                  <input id="wPrecip" type="number" min="0" step="0.1" value="0">
+                </label>
+                <label>Снег, м
+                  <input id="wSnow" type="number" min="0" step="0.05" value="0">
+                </label>
+              </div>
+              <div class="row">
+                <label>Сглаживание POC, клетки
+                  <input id="pocSigma" type="number" min="0.5" max="5" step="0.5" value="2.0">
+                </label>
+                <label>Перевыбор поведения, ч
+                  <input id="decisionInterval" type="number" min="0" max="48" step="0.5" value="3">
+                </label>
+              </div>
+              <p class="small">T ≤ 48 ч, R ≤ 120 км, частиц ≤ 100 000. Погода одна на весь радиус. Вода не моделируется: широкая вода и склоны круче 45° — барьеры.</p>
+            </div>
+
+            <details id="profileDetails" class="panel-card">
+              <summary>Профиль потерявшегося</summary>
+              <div class="panel-card-body">
+                <div class="row">
+                  <label>Возраст
+                    <input id="pAge" type="number" min="20" max="79" step="1" value="40">
+                  </label>
+                  <label>Пол
+                    <select id="pSex">
+                      <option value="m" selected>мужской</option>
+                      <option value="f">женский</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row">
+                  <label>Масса, кг
+                    <input id="pMass" type="number" min="25" max="250" step="1" value="75">
+                  </label>
+                  <label>Рост, м
+                    <input id="pHeight" type="number" min="1" max="2.5" step="0.01" value="1.75">
+                  </label>
+                </div>
+                <div class="row">
+                  <label>Подготовка (PAR 0–10)
+                    <input id="pActivity" type="number" min="0" max="10" step="1" value="5">
+                  </label>
+                  <label>Груз, кг
+                    <input id="pPack" type="number" min="0" max="80" step="1" value="5">
+                  </label>
+                </div>
+                <div class="row">
+                  <label>Здоровье
+                    <select id="pHealth">
+                      <option value="none" selected>без ограничений</option>
+                      <option value="heart">сердце/сосуды</option>
+                      <option value="lungs">лёгкие</option>
+                      <option value="chronic">хроническое</option>
+                      <option value="frailty">слабость/пожилой</option>
+                      <option value="mobility">подвижность</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="check-line"><input id="pProtection" type="checkbox"> защита от непогоды (допущение)</label>
+              </div>
+            </details>
+
+            <details id="hypDetails" class="panel-card">
+              <summary>Гипотезы поведения</summary>
+              <div class="panel-card-body">
+                <div id="hypothesisBox" class="hyp-box">
+                  <label class="check-line"><input type="checkbox" id="hypEnabled"> Режим гипотез (смесь PMF поведения)</label>
+                  <div id="hypList" style="display:none"></div>
+                  <button id="hypAddBtn" type="button" class="secondary compact" style="display:none">+ Гипотеза</button>
+                  <p class="small" id="hypHint" style="display:none">Опционально: каждая гипотеза — свой PMF 7 стратегий и вес.
+                    Частицы делятся между гипотезами по весам и не переходят между ними; профиль, погода и местность общие,
+                    общая POC — смесь по весам. Веса пользовательские (гипотеза штаба), не калибровка.</p>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="run-bar">
+          <button id="runPoc" class="primary" type="button" disabled><span class="btn-label">Рассчитать POC</span></button>
+          <p class="run-hint">Один расчёт. Срезы POC и предупреждения появятся во вкладке «Результат».</p>
+        </div>
+      </section>
+
+      <section id="reachBox" class="tab-panel" role="tabpanel" aria-labelledby="tabResult" data-tab-panel="result" hidden>
+        <div class="result-head">
+          <div id="reachStatus" class="status" aria-live="polite"></div>
+        </div>
+        <div class="tab-scroll">
+          <div id="resultLoading" class="result-loading" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <div><b>Идёт расчёт POC</b><span>Частицы, погода и рельеф…</span></div>
+          </div>
+          <div id="resultEmpty" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>
+            </div>
+            <h3>Здесь появится результат</h3>
+            <p id="resultEmptyHint">Кликните по карте, чтобы выбрать точку старта.</p>
+            <ol class="steps">
+              <li>Выберите точку на карте.</li>
+              <li>На вкладке «Расчёт» задайте T и нажмите «Рассчитать POC».</li>
+              <li>Изучите метрики, срезы и допущения.</li>
+            </ol>
+          </div>
+          <div id="resultBody" hidden>
+            <div id="reachWarnings"></div>
+            <div id="reachSummary"></div>
+            <details id="reachAssumptions" class="panel-card">
+              <summary>Допущения и параметры расчёта</summary>
+              <div id="reachAssumptionList" class="assumption-body"></div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section id="historyPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabHistory" data-tab-panel="history" hidden>
+        <div class="tab-scroll">
+          <div class="stack">
+            <div class="tab-lead">
+              <h2>Мои расчёты</h2>
+              <p class="small">Расчёты сохраняются в аккаунте вместе с параметрами и PNG-файлами. Старые снимки не пересчитываются.</p>
+            </div>
+            <section id="historyBox">
+              <div class="row history-toolbar">
+                <label>Поиск
+                  <input id="historySearch" type="search" placeholder="название, заметка, координаты…">
+                </label>
+                <button id="historyRefresh" class="secondary compact" type="button">Обновить</button>
+              </div>
+              <div id="historyList" class="history-list"></div>
+              <div id="historyStatus" class="small" aria-live="polite"></div>
+              <button id="rerunBtn" class="secondary" type="button" disabled>Пересчитать открытый расчёт текущей версией</button>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="expertPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabExpert" data-tab-panel="expert" hidden>
+        <div class="tab-scroll">
+          <div class="stack">
+            <div class="tab-lead">
+              <h2>Эксперт</h2>
+              <p class="small">Экспертный режим включён по умолчанию: все коэффициенты доступны для просмотра
+                и временного изменения (без входа — на текущую сессию, после входа — с сохранением).
+                Это сценарная оценка, а не откалиброванный прогноз.</p>
+            </div>
+
+            <section id="accountBox" class="card account-card">
+              <div id="accountGuest">
+                <p class="small">Войдите или зарегистрируйтесь, чтобы сохранять расчёты, настройки и калибровку.</p>
+                <div class="row">
+                  <label>Логин
+                    <input id="authUser" type="text" autocomplete="username" maxlength="32" placeholder="например, ivan">
+                  </label>
+                  <label>Пароль
+                    <input id="authPass" type="password" autocomplete="current-password" maxlength="200">
+                  </label>
+                </div>
+                <div class="row">
+                  <button id="loginBtn" class="compact" type="button">Войти</button>
+                  <button id="registerBtn" class="secondary compact" type="button">Регистрация</button>
+                </div>
+                <div id="authStatus" class="small" aria-live="polite"></div>
+                <p id="demoHint" class="small" style="display:none"></p>
+                <p class="small">Без входа расчёты работают, но не сохраняются в истории.</p>
+              </div>
+              <div id="accountUser" style="display:none">
+                <div class="account-head">
+                  <span>Личный кабинет: <b id="accountName"></b></span>
+                  <button id="logoutBtn" class="link-btn" type="button">Выйти</button>
+                </div>
+                <p class="small">Каждый расчёт автоматически сохраняется в истории вместе с параметрами и PNG-файлами.</p>
+                <button id="saveSettingsBtn" class="secondary compact" type="button">Сохранить настройки формы</button>
+                <div id="accountStatus" class="small" aria-live="polite"></div>
+                <details id="passwordDetails" class="sub-details">
+                  <summary>Сменить пароль</summary>
+                  <div class="row">
+                    <label>Текущий пароль
+                      <input id="oldPass" type="password" autocomplete="current-password">
+                    </label>
+                    <label>Новый пароль
+                      <input id="newPass" type="password" autocomplete="new-password">
+                    </label>
+                  </div>
+                  <button id="changePassBtn" class="secondary compact" type="button">Сменить пароль</button>
+                </details>
+              </div>
+            </section>
+
+            <details id="calibrationDetails" class="panel-card" open>
+              <summary>Калибровка модели</summary>
+              <div class="panel-card-body">
+                <p class="small">Меняйте параметры для новых расчётов. Значения применяются к активному профилю аккаунта и
+                  сохраняются снимком в каждом расчёте; старые результаты не пересчитываются.</p>
+                <div class="search-field">
+                  <input id="calSearch" type="search" placeholder="Найти параметр: название, ключ, источник…" aria-label="Поиск по параметрам">
+                </div>
+                <div id="calSearchStatus" class="small" aria-live="polite"></div>
+                <p class="small" id="calibrationGuestHint">Войдите в личный кабинет, чтобы сохранять активную калибровку и пресеты.</p>
+                <div id="calibrationGroups"></div>
+                <div class="row">
+                  <button id="saveCalibrationBtn" class="compact" type="button">Применить к новым расчётам</button>
+                  <button id="resetCalibrationBtn" class="secondary compact" type="button">Сброс</button>
+                </div>
+                <div id="calibrationStatus" class="small" aria-live="polite"></div>
+                <div class="preset-box">
+                  <div class="row">
+                    <label>Пресет
+                      <select id="presetSelect"></select>
+                    </label>
+                  </div>
+                  <div class="row">
+                    <label>Название пресета
+                      <input id="presetName" type="text" maxlength="80" placeholder="например, зима-тайга">
+                    </label>
+                  </div>
+                  <div class="row">
+                    <button id="savePresetBtn" class="secondary compact" type="button">Сохранить пресет</button>
+                    <button id="applyPresetBtn" class="secondary compact" type="button">Активировать</button>
+                    <button id="deletePresetBtn" class="secondary compact danger" type="button">Удалить</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <details id="sourcesDetails" class="panel-card">
+              <summary>Допущения и источники</summary>
+              <div class="panel-card-body">
+                <p class="small">Каждый коэффициент реестра имеет статус: <b>источник</b> — из публикации
+                  или физическая константа; <b>априорное (литература)</b> — перенесено из литературы
+                  приблизительно; <b>допущение</b> — экспертная оценка, не измерение.
+                  Изменение параметров не пересчитывает старые снимки расчётов.</p>
+                <div id="assumptionSources"></div>
+              </div>
+            </details>
+
+            <details id="sources" class="panel-card">
+              <summary>Доступность слоёв и атрибуция</summary>
+              <div class="panel-card-body">
+                <div id="layers" class="layers"></div>
+                <p class="small" id="attribution"></p>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+    </div>
   </aside>
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>

@@ -11,6 +11,7 @@ import app
 import config
 import fatigue
 import movement
+import profile
 import storage
 
 
@@ -168,7 +169,7 @@ def test_saved_runs_artifacts_history_and_isolation(monkeypatch, tmp_path):
     cache, data = _patch(monkeypatch, tmp_path)
     body = {
         "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 10.0, "n": 64,
-        "n_particles": 500, "seed": 1, "weather_mode": "neutral", "auto_expand": False,
+        "n_particles": 500, "seed": 1, "weather_mode": "neutral",
         "behavior_weights": [0, 0, 1, 0, 0, 0, 0],
     }
     with TestClient(app.app) as alice:
@@ -176,15 +177,15 @@ def test_saved_runs_artifacts_history_and_isolation(monkeypatch, tmp_path):
         assert alice.get("/api/runs").status_code == 401
         alice.post("/api/auth/register", json={"username": "alice", "password": "secret1"})
         alice.put("/api/account/calibration", json={
-            "overrides": {"fatigue.grip_rain": 0.5}
+            "overrides": {"fatigue.g_floor": 0.5}
         })
 
         r = alice.post("/api/simulate", json=body)
         assert r.status_code == 200, r.text
         d = r.json()
         assert d["params"]["model_params"]["modified"] is True
-        assert d["params"]["model_params"]["overrides"] == {"fatigue.grip_rain": 0.5}
-        assert d["params"]["model_params"]["effective"]["fatigue.grip_rain"] == pytest.approx(0.5)
+        assert d["params"]["model_params"]["overrides"] == {"fatigue.g_floor": 0.5}
+        assert d["params"]["model_params"]["effective"]["fatigue.g_floor"] == pytest.approx(0.5)
         assert "saved_run" in d
         run_id = d["saved_run"]["id"]
         assert (data / "runs" / run_id / "overlay_fill.png").is_file()
@@ -200,7 +201,7 @@ def test_saved_runs_artifacts_history_and_isolation(monkeypatch, tmp_path):
         assert resp["overlay"]["contour_data_url"].endswith("/overlay_contours.png")
         assert all(s["data_url"].startswith(f"/api/runs/{run_id}/artifact/") for s in resp["snapshots"])
         assert ld["request"]["lat"] == pytest.approx(61.67)
-        assert ld["model_params"]["overrides"] == {"fatigue.grip_rain": 0.5}
+        assert ld["model_params"]["overrides"] == {"fatigue.g_floor": 0.5}
         assert ld["algorithm_version"] == d["params"]["model_params"]["algorithm_version"]
         assert ld["params_hash"] == d["params"]["model_params"]["params_hash"]
         assert "saved_run" not in resp
@@ -226,11 +227,11 @@ def test_saved_runs_artifacts_history_and_isolation(monkeypatch, tmp_path):
 
         # изменение калибровки не меняет старый результат
         alice.put("/api/account/calibration", json={
-            "overrides": {"fatigue.grip_rain": 0.9}
+            "overrides": {"fatigue.g_floor": 0.9}
         })
         old = alice.get(f"/api/runs/{run_id}").json()
-        assert old["model_params"]["overrides"] == {"fatigue.grip_rain": 0.5}
-        assert old["response"]["params"]["model_params"]["overrides"] == {"fatigue.grip_rain": 0.5}
+        assert old["model_params"]["overrides"] == {"fatigue.g_floor": 0.5}
+        assert old["response"]["params"]["model_params"]["overrides"] == {"fatigue.g_floor": 0.5}
 
         # второй пользователь не видит чужие расчёты и файлы
         with TestClient(app.app) as bob:
@@ -252,6 +253,31 @@ def test_saved_runs_artifacts_history_and_isolation(monkeypatch, tmp_path):
         assert g.status_code == 200
         assert "saved_run" not in g.json()
         assert client_runs_disabled(guest)
+
+
+def test_hypotheses_snapshot_saved_in_history(monkeypatch, tmp_path):
+    _cache, data = _patch(monkeypatch, tmp_path)
+    body = {
+        "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 10.0, "n": 64,
+        "n_particles": 500, "seed": 1, "weather_mode": "neutral",
+        "decision_interval_h": 0.0,
+        "hypotheses": [
+            {"name": "восток", "weight": 2, "behavior_weights": [0, 0, 1, 0, 0, 0, 0]},
+            {"name": "стоять", "weight": 1, "behavior_weights": [0, 0, 0, 1, 0, 0, 0]},
+        ],
+    }
+    with TestClient(app.app) as client:
+        client.post("/api/auth/register", json={"username": "hyp", "password": "secret1"})
+        r = client.post("/api/simulate", json=body)
+        assert r.status_code == 200, r.text
+        run_id = r.json()["saved_run"]["id"]
+        loaded = client.get(f"/api/runs/{run_id}").json()
+        assert loaded["request"]["hypotheses"] == body["hypotheses"]
+        assert [h["name"] for h in loaded["response"]["hypotheses"]] == ["восток", "стоять"]
+        assert [h["weight"] for h in loaded["response"]["hypotheses"]] == pytest.approx([2 / 3, 1 / 3])
+        # снимок также доступен в списке истории
+        lst = client.get("/api/runs").json()["runs"]
+        assert lst[0]["id"] == run_id
 
 
 def client_runs_disabled(client) -> bool:
@@ -300,22 +326,22 @@ def test_demo_account_seeded_once_with_known_data(monkeypatch, tmp_path):
 
 def test_model_params_affect_simulation_and_restore(monkeypatch, tmp_path):
     _patch(monkeypatch, tmp_path)
-    old_grip = fatigue.GRIP_RAIN
+    old_frac = profile.SUSTAINABLE_FRACTION
     body = {
         "lat": 61.67, "lon": 50.82, "t_hours": 0.5, "radius_km": 15.0, "n": 64,
-        "n_particles": 800, "seed": 7, "weather_mode": "manual", "auto_expand": False,
+        "n_particles": 800, "seed": 7, "weather_mode": "manual",
         "weather": {"temp_c": 10.0, "precip_mm_h": 2.0},
         "behavior_weights": [0, 0, 1, 0, 0, 0, 0],
     }
     with TestClient(app.app) as client:
         base = client.post("/api/simulate", json=body)
         slow = client.post("/api/simulate", json={
-            **body, "model_params": {"fatigue.grip_rain": 0.5}
+            **body, "model_params": {"profile.sustainable_fraction": 0.2}
         })
         assert base.status_code == 200 and slow.status_code == 200
         assert slow.json()["metrics"]["r50_km"] < base.json()["metrics"]["r50_km"]
         assert slow.json()["metrics"]["r50_km"] > 0
-        assert fatigue.GRIP_RAIN == pytest.approx(old_grip)
+        assert profile.SUSTAINABLE_FRACTION == pytest.approx(old_frac)
         bad = client.post("/api/simulate", json={
             **body, "model_params": {"unknown.param": 1.0}
         })

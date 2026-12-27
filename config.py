@@ -4,10 +4,26 @@
 ядро симуляции частиц — в simulate.py.
 """
 import os
+import sys
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+
+def _bundle_dir() -> Path:
+    """Каталог ресурсов, упакованных в exe (PyInstaller _MEIPASS) или проекта."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    return Path(__file__).resolve().parent
+
+
+def _runtime_dir() -> Path:
+    """Каталог для изменяемых данных: рядом с exe или с исходниками."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _runtime_dir()
+STATIC_DIR = _bundle_dir() / "static"
 CACHE_DIR = BASE_DIR / "cache"
 DATA_DIR = BASE_DIR / "data"       # постоянное хранилище аккаунтов и сохранённых расчётов
 
@@ -24,9 +40,10 @@ DEMO_SHOW_HINT = os.environ.get("SUPERMAPA_DEMO_HINT", "1").lower() not in ("0",
 DEMO_SETTINGS = {
     "radius": "15", "gridsize": "512",
     "showSurface": True, "showOsm": True, "showPoc": True,
-    "opacity": "100", "pocOpacity": "95", "pocContoursOnly": True,
+    "opacity": "100", "pocOpacity": "95", "pocContoursOnly": False,
     "tHours": "24", "reachMode": "day_only", "startDatetime": "", "tzOffset": "3",
-    "weatherMode": "auto", "nParticles": "12000", "pocSigma": "2.0",
+    "weatherMode": "auto", "nParticles": "50000", "pocSigma": "2.0",
+    "decisionInterval": "3", "hypEnabled": False,
     "wTemp": "10", "wWind": "0", "wPrecip": "0", "wSnow": "0",
     "pAge": "40", "pSex": "m", "pMass": "75", "pHeight": "1.75",
     "pActivity": "5", "pPack": "5", "pHealth": "none", "pProtection": False,
@@ -90,7 +107,7 @@ USER_AGENT = "SuperKarta/0.1 (student prototype; contact: local)"
 
 # --- Кэш на диске ---
 CACHE_VERSION = 3         # менять при изменении палитры/формата: старый кэш не используется
-GRID_CACHE_VERSION = 2    # версия кэша сеток расчёта (добавлены доли ширины воды)
+GRID_CACHE_VERSION = 3    # версия кэша сеток расчёта (площадное усреднение DEM)
 CACHE_KEEP_RESULTS = 100  # сколько последних расчётов (сетки + оверлеи) хранить
 CACHE_MAX_MB = 300        # общий предел размера папки cache/
 
@@ -136,18 +153,18 @@ MIN_RADIUS_KM = 1.0
 MAX_RADIUS_KM = 120.0
 DEFAULT_RADIUS_KM = 15.0
 LARGE_RADIUS_KM = 60.0          # с этого радиуса шаг сетки не должен быть грубее
-LARGE_RADIUS_GRID = 1024
+LARGE_RADIUS_GRID = 1024        # минимум сетки при R >= LARGE_RADIUS_KM
 
 # --- Расчёт POC (симуляция частиц) ---
 MIN_HOURS = 0.5
 MAX_HOURS = 48.0
 DEFAULT_HOURS = 24.0
 DEFAULT_TZ_OFFSET_H = 3.0       # Коми/Москва (UTC+3); дата-время без пояса трактуется в нём
-MAX_REACH_GRID = 1024
+MAX_REACH_GRID = 2048
 MIN_PARTICLES = 500
-MAX_PARTICLES = 20000
-DEFAULT_PARTICLES = 12000
-EDGE_MASS_EXPAND = 0.005        # доля частиц на краю квадрата -> авто-расширение радиуса
+MAX_PARTICLES = 100000
+DEFAULT_PARTICLES = 50000
+EDGE_MASS_EXPAND = 0.005        # доля частиц на краю квадрата -> удвоение радиуса (auto_expand)
 
 ATTRIBUTION = (
     "Покрытие: © ESA WorldCover 2021 (CC-BY 4.0) / WMS Terrascope · "

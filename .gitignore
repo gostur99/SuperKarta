@@ -1,6 +1,9 @@
 .venv/
 cache/
 data/
+build/
+dist/
+build_exe.log
 __pycache__/
 .pytest_cache/
 *.pyc

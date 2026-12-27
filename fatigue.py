@@ -44,9 +44,13 @@ SNOW_ETA_PER_M = 8.0       # +0.8 η на 0.1 м снега (Pandolf снег 1.
 SNOW_ETA_MAX = 0.8
 REST_COLD_SLOPE = 0.05     # +5% расхода в покое на °C ниже 0 без защиты
 REST_COLD_MAX = 0.5
-REST_WET_FACTOR = 1.2      # дождь/снегопад без укрытия в покое
+REST_WET_FACTOR = 1.2      # дождь/снегопад без укрытия в покое (при полной интенсивности)
 GRIP_RAIN = 0.95           # мокрое покрытие (допущение)
 GRIP_SNOW = 0.90           # снегопад (допущение)
+# Непрерывная рампа осадков: 0 при 0, полный штраф при >= порога.
+# Порог 0.5 — прежняя ступенька >0.5 мм/ч (или см/ч), источник функции не измерен — допущение.
+PRECIP_RAMP_MM_H = 0.5
+SNOWFALL_RAMP_CM_H = 0.5
 GRADE_MIN, GRADE_MAX = -0.15, 0.50  # предел применимости Pandolf
 
 ASSUMPTIONS = [
@@ -58,6 +62,10 @@ ASSUMPTIONS = [
     "Снег: η += 0.8 на 0.1 м глубины (до +0.8); сцепление: дождь ×0.95, снегопад ×0.90 — допущения.",
     "Бодрствование: без штрафа до 16 ч, далее −1% P_lim в час (пол 0.60); сон ночью при отдыхе восстанавливает бодрствование — допущение.",
     "В покое холод без защиты ускоряет расход G до +50% при −10 °C, осадки ×1.2 — допущение.",
+    "Защита от непогоды (weather_protection): отменяет холодовую надбавку к расходу при движении "
+    "и холод/осадки в покое; снег на местности (η, сцепление), покров, уклон, вода и жара остаются — допущение.",
+    "Осадки/снегопад влияют на сцепление и расход в покое непрерывной рампой от 0 до порога "
+    "(0.5 мм/ч и 0.5 см/ч): при пороге — прежние ×0.95/×0.90 и ×1.2, функция рампы — допущение.",
 ]
 
 
@@ -126,13 +134,22 @@ def snow_eta_add(snow_depth_m) -> np.ndarray:
     return np.minimum(SNOW_ETA_PER_M * d, SNOW_ETA_MAX)
 
 
+def _ramp(value, threshold) -> np.ndarray:
+    """0…1: линейная рампа от 0 до порога (порог > 0)."""
+    v = np.maximum(_as_array(value), 0.0)
+    t = float(threshold)
+    if t <= 0.0:
+        return (v > 0.0).astype(np.float64)
+    return np.clip(v / t, 0.0, 1.0)
+
+
 def grip_factor(precip_mm_h, snowfall_cm_h) -> np.ndarray:
-    rain = _as_array(precip_mm_h) > 0.5
-    snow = _as_array(snowfall_cm_h) > 0.5
-    out = np.ones(np.broadcast(rain, snow).shape, dtype=np.float64)
-    out = np.where(rain, GRIP_RAIN, out)
-    out = np.where(snow, GRIP_SNOW, out)
-    return out
+    """Непрерывный множитель сцепления: 1 при 0, GRIP_* при осадках ≥ порога."""
+    r = _ramp(precip_mm_h, PRECIP_RAMP_MM_H)
+    s = _ramp(snowfall_cm_h, SNOWFALL_RAMP_CM_H)
+    out = 1.0 - (1.0 - GRIP_RAIN) * r
+    out = out * (1.0 - (1.0 - GRIP_SNOW) * s)
+    return out.astype(np.float64)
 
 
 def rest_energy_factor(sample: WeatherSample, protected: bool = False) -> float:
@@ -144,8 +161,11 @@ def rest_energy_factor(sample: WeatherSample, protected: bool = False) -> float:
     if cold > 0:
         f += REST_COLD_SLOPE * cold
         f = min(f, 1.0 + REST_COLD_MAX)
-    if sample.precip_mm_h > 0.5 or sample.snowfall_cm_h > 0.5:
-        f *= REST_WET_FACTOR
+    wet = max(
+        float(_ramp(sample.precip_mm_h, PRECIP_RAMP_MM_H)),
+        float(_ramp(sample.snowfall_cm_h, SNOWFALL_RAMP_CM_H)),
+    )
+    f *= 1.0 + (REST_WET_FACTOR - 1.0) * wet
     return float(f)
 
 
@@ -214,7 +234,9 @@ def advance(
 
     basal = p_basal_w(W, L)
     P_lim = p_lim_eff(p_lim_base, G0, sample, A0, W, L)
-    cold = float(cold_p_factor(sample.apparent_c))
+    # Защита от непогоды: личная экипировка снимает холодовую надбавку к
+    # расходу в движении (cold_p_factor); снег/покров, уклон, вода и жара остаются.
+    cold = 1.0 if protected else float(cold_p_factor(sample.apparent_c))
     grip = float(grip_factor(sample.precip_mm_h, sample.snowfall_cm_h))
 
     shape = np.broadcast(R0, G0, A0, mov, vt, sl, eta, P_lim).shape

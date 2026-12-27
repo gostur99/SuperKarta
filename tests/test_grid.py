@@ -154,6 +154,38 @@ def test_overlay_px_for_radius():
     assert grid.overlay_px_for(60.0) == 2048
 
 
+def test_aggregate_scalar_coarse_source_fills_all_cells():
+    """DEM грубее сетки: пиксель делится между клетками, пропусков нет."""
+    lat0, lon0, radius_m, n = 61.67, 50.82, 5000.0, 32
+    step = 2 * radius_m / n
+    lat_rows = np.linspace(lat0 + 0.08, lat0 - 0.08, 4)   # ~5 км/пиксель
+    lon_cols = np.linspace(lon0 - 0.14, lon0 + 0.14, 4)
+    vals = np.full((4, 4), 150.0)
+    out = grid.aggregate_scalar(vals, lat_rows, lon_cols, lat0, lon0, radius_m, step, n)
+    assert np.isfinite(out).all()
+    assert out == pytest.approx(150.0)
+
+
+def test_aggregate_scalar_fine_source_and_nan():
+    """Источник мельче сетки усредняется; зона NaN остаётся NaN."""
+    lat0, lon0, radius_m, n = 61.67, 50.82, 1000.0, 4
+    step = 2 * radius_m / n
+    lat_rows = np.linspace(lat0 + 0.009, lat0 - 0.009, 8)
+    lon_cols = np.linspace(lon0 - 0.02, lon0 + 0.02, 8)
+    vals = np.full((8, 8), 10.0)
+    vals[:, 4:] = 200.0
+    out = grid.aggregate_scalar(vals, lat_rows, lon_cols, lat0, lon0, radius_m, step, n)
+    assert np.isfinite(out).all()
+    assert out.min() == pytest.approx(10.0)
+    assert out.max() == pytest.approx(200.0)
+    assert out.mean() == pytest.approx(105.0, abs=5.0)
+    nan_vals = np.full((4, 4), np.nan)
+    nan_out = grid.aggregate_scalar(nan_vals, np.linspace(lat0 + 0.08, lat0 - 0.08, 4),
+                                    np.linspace(lon0 - 0.14, lon0 + 0.14, 4),
+                                    lat0, lon0, radius_m, step, n)
+    assert not np.isfinite(nan_out).any()
+
+
 def test_recolor_uses_display_palette():
     # PNG в натуральных цветах WorldCover: лес и болото
     rgb_forest, rgb_bog = config.CLASSES[10][0], config.CLASSES[90][0]

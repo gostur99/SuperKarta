@@ -54,8 +54,14 @@ def test_profile_vo2max_jackson_equation_and_validation():
     assert profile.speed_factor(profile.Profile(health="mobility")) < 1.0
     with pytest.raises(ValueError):
         profile.Profile(sex="x").validate()
-    with pytest.raises(ValueError):
-        profile.Profile(age=5).validate()
+    # Jackson et al. (1990): вне 20…79 лет формула не экстраполируется
+    assert profile.Profile(age=profile.JACKSON_AGE_MIN).validate().age == 20
+    assert profile.Profile(age=profile.JACKSON_AGE_MAX).validate().age == 79
+    for bad_age in (19.0, 19.9, 79.1, 80.0, 5.0):
+        with pytest.raises(ValueError, match="20…79"):
+            profile.Profile(age=bad_age).validate()
+        with pytest.raises(ValueError, match="20…79"):
+            profile.vo2max_ml_kg_min(profile.Profile(age=bad_age))
 
 
 def test_vo2max_ordered_by_activity_and_age():
@@ -183,6 +189,19 @@ def test_weather_no_double_penalty_and_factors():
     assert float(fatigue.grip_factor(1.0, 0.0)) == pytest.approx(0.95)
     assert float(fatigue.grip_factor(0.0, 1.0)) == pytest.approx(0.90)
     assert float(fatigue.grip_factor(0.0, 0.0)) == pytest.approx(1.0)
+    # v0.9: непрерывная рампа осадков (без ступеньки >0.5) и плато выше порога
+    assert float(fatigue.grip_factor(0.25, 0.0)) == pytest.approx(0.975)
+    assert float(fatigue.grip_factor(0.4, 0.0)) < float(fatigue.grip_factor(0.2, 0.0)) < 1.0
+    near = float(fatigue.grip_factor(fatigue.PRECIP_RAMP_MM_H - 1e-6, 0.0))
+    at = float(fatigue.grip_factor(fatigue.PRECIP_RAMP_MM_H, 0.0))
+    assert near == pytest.approx(at, abs=1e-5)
+    assert float(fatigue.grip_factor(5.0, 0.0)) == pytest.approx(float(fatigue.grip_factor(0.5, 0.0)))
+    # покой: рампа даёт половину штрафа при половине порога и без разрыва на пороге
+    assert fatigue.rest_energy_factor(WeatherSample(precip_mm_h=0.25)) == pytest.approx(1.1)
+    r_near = fatigue.rest_energy_factor(WeatherSample(precip_mm_h=fatigue.PRECIP_RAMP_MM_H - 1e-6))
+    r_at = fatigue.rest_energy_factor(WeatherSample(precip_mm_h=fatigue.PRECIP_RAMP_MM_H))
+    assert r_near == pytest.approx(r_at, abs=1e-5)
+    assert r_at == pytest.approx(fatigue.REST_WET_FACTOR)
 
     # холод повышает P шага, но не меняет доступную скорость местности при P<P_lim
     cold = WeatherSample(temp_c=-10, apparent_c=-10)
@@ -195,6 +214,37 @@ def test_weather_no_double_penalty_and_factors():
     hot = WeatherSample(temp_c=35, apparent_c=35)
     h = _step(v_terrain_ms=np.array([0.8]), sample=hot, dt_h=0.5)
     assert float(h["p_lim_w"][0]) < float(fatigue.p_lim_eff(500.0, 1.0, NEUTRAL, 0.0, 75.0, 5.0))
+
+
+def test_weather_protection_cancels_cold_in_movement_and_rest_but_keeps_snow():
+    cold = WeatherSample(temp_c=-20, apparent_c=-25)
+    # покой: без защиты холод/осадки ускоряют расход G, с защитой — базовый расход
+    rest_open = _step(R=np.array([0.5]), G=np.array([1.0]), moving=np.array([False]),
+                      sample=cold, dt_h=2.0)
+    rest_prot = _step(R=np.array([0.5]), G=np.array([1.0]), moving=np.array([False]),
+                      sample=cold, dt_h=2.0, protected=True)
+    assert float(fatigue.rest_energy_factor(cold, protected=False)) > 1.0
+    assert float(fatigue.rest_energy_factor(cold, protected=True)) == pytest.approx(1.0)
+    assert float(rest_prot["G"][0]) > float(rest_open["G"][0])
+
+    # движение выше P_lim: без защиты холод режет допустимую скорость, с защитой — нет
+    kw = dict(mass_kg=100.0, load_kg=20.0, p_lim_base=300.0,
+              v_terrain_ms=np.array([1.4]), dt_h=0.5)
+    move_open = _step(R=np.array([0.0]), sample=cold, **kw)
+    move_prot = _step(R=np.array([0.0]), sample=cold, protected=True, **kw)
+    assert float(move_prot["dist_m"][0]) > float(move_open["dist_m"][0]) > 0.0
+
+    # защита не отменяет снег на местности (η) и сцепление
+    snowy = WeatherSample(temp_c=-5, apparent_c=-5, snowfall_cm_h=1.0, snow_depth_m=0.2)
+    dry = WeatherSample(temp_c=-5, apparent_c=-5)
+    snowy_step = _step(R=np.array([1.0]), sample=snowy, protected=True, dt_h=0.5)
+    dry_step = _step(R=np.array([1.0]), sample=dry, protected=True, dt_h=0.5)
+    assert float(fatigue.grip_factor(0.0, 1.0)) == pytest.approx(fatigue.GRIP_SNOW)
+    assert float(snowy_step["dist_m"][0]) < float(dry_step["dist_m"][0])
+    # жара по-прежнему снижает P_lim при защите
+    hot = WeatherSample(temp_c=35, apparent_c=35)
+    p_hot = _step(R=np.array([1.0]), sample=hot, protected=True, dt_h=0.5)
+    assert float(p_hot["p_lim_w"][0]) < float(fatigue.p_lim_eff(500.0, 1.0, NEUTRAL, 0.0, 75.0, 5.0))
 
 
 def test_alertness_reduces_limit_with_sleeplessness():
@@ -245,6 +295,7 @@ def test_weather_series_interpolation_and_modes():
     s = weather.series_from_openmeteo(payload, start, 2.0)
     assert s.source == "open-meteo"
     assert s.times_h[0] == pytest.approx(-0.5)
+    assert "temperature_2m" in s.missing_note and "apparent_temperature" in s.missing_note
     a = s.at(0.0)  # 00:30 UTC -> середина между -10 и -8
     assert a.temp_c == pytest.approx(-9.0)
     assert a.precip_mm_h == pytest.approx(0.5)
@@ -296,6 +347,73 @@ def test_weather_cache_and_fallback(monkeypatch, tmp_path):
     # neutral и без даты
     s4 = asyncio.run(weather.load_weather(10.0, 20.0, None, 12.0, mode="auto", cache_dir=tmp_path))
     assert s4.source == "neutral"
+
+
+def test_weather_cache_version_ttl_and_stale_fallback(monkeypatch, tmp_path):
+    """v0.9: ключ кэша версионирован, TTL форсирует обновление, устаревший кэш — только запасной."""
+    import os
+    import time
+
+    calls = []
+    temps = [-5.0, -7.0]
+
+    def payload(t):
+        return {"hourly": {
+            "time": ["2026-01-10T00:00", "2026-01-10T01:00"],
+            "temperature_2m": [t, t], "apparent_temperature": [t, t],
+            "precipitation": [0, 0], "snowfall": [0, 0], "snow_depth": [0.2, 0.2],
+            "wind_speed_10m": [5, 5], "cloud_cover": [100, 100],
+            "relative_humidity_2m": [80, 80], "weather_code": [71, 71],
+        }}
+
+    async def fake_fetch(lat, lon, sd, ed, api):
+        calls.append(api)
+        return payload(temps[min(len(calls) - 1, len(temps) - 1)]), api
+
+    monkeypatch.setattr(weather, "_fetch_openmeteo", fake_fetch)
+    start = datetime(2026, 1, 10, 0, 0, tzinfo=timezone.utc)
+    s1 = asyncio.run(weather.load_weather(
+        61.67, 50.82, start, 12.0, mode="auto", cache_dir=tmp_path, cache_ttl_h=1.0))
+    assert not s1.cached and s1.at(0.0).temp_c == pytest.approx(-5.0)
+    assert len(calls) == 1
+    files = list(tmp_path.glob("*.json"))
+    assert len(files) == 1
+    # Ключ включает версию, набор переменных, API, координаты и даты.
+    key_now = weather._weather_cache_key(61.67, 50.82, "2026-01-10", "2026-01-12", "archive")
+    assert files[0].stem == key_now
+    assert key_now != weather._weather_cache_key(61.67, 50.82, "2026-01-10", "2026-01-12", "forecast")
+    orig_ver = weather.WEATHER_CACHE_VERSION
+    monkeypatch.setattr(weather, "WEATHER_CACHE_VERSION", orig_ver + 1)
+    assert weather._weather_cache_key(61.67, 50.82, "2026-01-10", "2026-01-12", "archive") != key_now
+    monkeypatch.setattr(weather, "WEATHER_CACHE_VERSION", orig_ver)
+    orig_vars = weather.HOURLY_VARS
+    monkeypatch.setattr(weather, "HOURLY_VARS", orig_vars + ["extra_var"])
+    assert weather._weather_cache_key(61.67, 50.82, "2026-01-10", "2026-01-12", "archive") != key_now
+    monkeypatch.setattr(weather, "HOURLY_VARS", orig_vars)
+
+    # Свежий кэш не запрашивает сеть.
+    s_fresh = asyncio.run(weather.load_weather(
+        61.67, 50.82, start, 12.0, mode="auto", cache_dir=tmp_path, cache_ttl_h=1.0))
+    assert s_fresh.cached is True and len(calls) == 1
+
+    # Состарили файл сильнее TTL -> сеть вызывается снова, температура обновилась.
+    old = time.time() - 2.0 * 3600.0
+    os.utime(files[0], (old, old))
+    s2 = asyncio.run(weather.load_weather(
+        61.67, 50.82, start, 12.0, mode="auto", cache_dir=tmp_path, cache_ttl_h=1.0))
+    assert len(calls) == 2 and s2.cached is False
+    assert s2.at(0.0).temp_c == pytest.approx(-7.0)
+
+    # Снова устарел, сеть сломана -> берём устаревший кэш с пометкой, не neutral.
+    os.utime(files[0], (old, old))
+    async def broken(*_args):
+        raise RuntimeError("no net")
+    monkeypatch.setattr(weather, "_fetch_openmeteo", broken)
+    s3 = asyncio.run(weather.load_weather(
+        61.67, 50.82, start, 12.0, mode="auto", cache_dir=tmp_path, cache_ttl_h=1.0))
+    assert s3.source == "open-meteo" and s3.cached is True
+    assert "устаревший кэш" in s3.note
+    assert s3.at(0.0).temp_c == pytest.approx(-7.0)
 
 
 # --------------------------------------------------------------------------

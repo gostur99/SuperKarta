@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import math
+import time
 from dataclasses import dataclass, replace, asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,7 +35,8 @@ HOURLY_VARS = [
     "relative_humidity_2m",
     "weather_code",
 ]
-WEATHER_CACHE_VERSION = 1
+WEATHER_CACHE_VERSION = 2      # v0.9: ключ включает версию, набор переменных и API
+WEATHER_CACHE_TTL_H = 24.0     # v0.9: кэш погоды старше TTL перезапрашивается (допущение)
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,7 @@ ASSUMPTIONS = [
     "Погода: Open-Meteo (архив/прогноз), одна точка на весь радиус — допущение.",
     "Нейтральный режим: +10 °C, без осадков и ветра, без снега.",
     "Ветер учитывается только через wind chill (кажущуюся температуру) и холодный расход энергии; влага/вода не моделируются.",
+    "Кэш погоды: ключ включает версию, набор переменных, API, координаты (0.01°) и даты; TTL 24 ч (допущение), устаревший кэш используется только при сбое сети.",
 ]
 
 
@@ -82,6 +85,7 @@ class WeatherSeries:
     source: str = "neutral"
     cached: bool = False
     note: str = ""
+    missing_note: str = ""
 
     def at(self, t_h: float) -> WeatherSample:
         t = float(np.clip(t_h, self.times_h[0], self.times_h[-1]))
@@ -122,6 +126,7 @@ class WeatherSeries:
             "wind_max_kmh": round(float(self.wind_kmh.max()), 1),
             "precip_max_mm_h": round(float(self.precip_mm_h.max()), 2),
             "snow_depth_max_m": round(float(self.snow_depth_m.max()), 2),
+            "missing_note": self.missing_note,
         }
 
 
@@ -182,13 +187,19 @@ def series_from_openmeteo(
     if not times:
         raise ValueError("Open-Meteo: пустой hourly.time")
 
+    missing: dict[str, int] = {}
+
     def arr(name: str, default: float = 0.0) -> np.ndarray:
         vals = hourly.get(name)
         if not vals:
+            missing[name] = len(times)
             return np.full(len(times), default, dtype=np.float64)
         out = np.array([np.nan if v is None else float(v) for v in vals], dtype=np.float64)
-        # дыры заполняем ближайшим известным значением
-        if np.isnan(out).any():
+        # дыры заполняем ближайшим известным значением, но отмечаем их для предупреждения.
+        nan_mask = ~np.isfinite(out)
+        if nan_mask.any():
+            missing[name] = int(nan_mask.sum())
+            out[nan_mask] = np.nan
             good = np.flatnonzero(~np.isnan(out))
             if good.size == 0:
                 out[:] = default
@@ -218,11 +229,31 @@ def series_from_openmeteo(
         "humidity_pct": arr("relative_humidity_2m", 60.0),
         "code": arr("weather_code", 0.0),
     }
-    return WeatherSeries(times_h=times_h, source="open-meteo", cached=cached, **fields)
+    missing_note = ""
+    if missing:
+        parts = ", ".join(f"{name}×{cnt}" for name, cnt in missing.items())
+        missing_note = f"Open-Meteo: пропущено значений ({parts}); заполнено ближайшими/по умолчанию"
+    return WeatherSeries(
+        times_h=times_h, source="open-meteo", cached=cached, missing_note=missing_note, **fields
+    )
+
+
+def _cache_fresh(path: Path, ttl_h: float | None = None) -> bool:
+    """Свежесть файла кэша по mtime; ttl_h <= 0 отключает устаревание."""
+    ttl = float(WEATHER_CACHE_TTL_H if ttl_h is None else ttl_h)
+    if ttl <= 0.0:
+        return True
+    try:
+        age_h = (time.time() - path.stat().st_mtime) / 3600.0
+    except OSError:
+        return False
+    return age_h <= ttl
 
 
 def _weather_cache_key(lat: float, lon: float, start_date: str, end_date: str, api: str) -> str:
-    s = f"w{WEATHER_CACHE_VERSION}_{api}_{lat:.2f}_{lon:.2f}_{start_date}_{end_date}"
+    """Ключ кэша: версия, хэш набора переменных, API, координаты и даты."""
+    varsig = hashlib.sha1(",".join(HOURLY_VARS).encode("utf-8")).hexdigest()[:8]
+    s = f"w{WEATHER_CACHE_VERSION}_{varsig}_{api}_{lat:.2f}_{lon:.2f}_{start_date}_{end_date}"
     return hashlib.md5(s.encode()).hexdigest()[:16]
 
 
@@ -272,6 +303,7 @@ async def load_weather(
     mode: str = "auto",
     manual: WeatherSample | None = None,
     cache_dir: Path | None = None,
+    cache_ttl_h: float | None = None,
 ) -> WeatherSeries:
     """Загрузить погоду (auto/manual/neutral). При сбое сети — нейтральная с пометкой."""
     if mode == "neutral":
@@ -303,12 +335,19 @@ async def load_weather(
         path = cache_root / f"{key}.json"
         payload = None
         cached = False
+        stale_used = False
+        stale_payload = None
         if path.exists():
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 cached = True
             except Exception:
                 payload = None
+        if payload is not None and not _cache_fresh(path, cache_ttl_h):
+            # Прогноз/архив устарел: пробуем перезапросить; старый кэш держим как запасной.
+            stale_payload = payload
+            payload = None
+            cached = False
         if payload is None:
             try:
                 payload, _ = await asyncio.wait_for(
@@ -320,10 +359,19 @@ async def load_weather(
                 tmp.replace(path)
             except Exception as exc:  # пробуем следующий API, потом нейтральную
                 last_err = f"{type(exc).__name__}: {exc}"
-                continue
+                if stale_payload is not None:
+                    payload = stale_payload
+                    cached = True
+                    stale_used = True
+                else:
+                    continue
         try:
             series = series_from_openmeteo(payload, start_utc, horizon_h, cached=cached)
-            series.note = f"Open-Meteo ({api})" + (" из кэша" if cached else "")
+            series.note = (
+                f"Open-Meteo ({api})"
+                + (" из кэша" if cached else "")
+                + (" (устаревший кэш)" if stale_used else "")
+            )
             return series
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"

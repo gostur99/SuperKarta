@@ -275,29 +275,67 @@ def aggregate_water(classes, lat_rows, lon_cols, lat0, lon0, radius_m, step, n):
     return wide, narrow
 
 
+def _pixel_edges(centers: np.ndarray) -> np.ndarray:
+    """Границы пикселей по их центрам (ось монотонна и равномерна в пределах процентов)."""
+    c = np.asarray(centers, dtype=np.float64)
+    mid = (c[:-1] + c[1:]) / 2.0
+    return np.concatenate(([c[0] - (c[1] - c[0]) / 2.0], mid,
+                           [c[-1] + (c[-1] - c[-2]) / 2.0]))
+
+
+def _resample_axis(values, valid, src_edges, dst_edges, axis):
+    """Площадное усреднение вдоль оси: интеграл кусочно-постоянной функции.
+
+    Возвращает (сумма, вес покрытия) для каждой клетки назначения. Работает и
+    при укрупнении, и при измельчении: пиксель источника, накрывающий несколько
+    клеток, делится между ними пропорционально перекрытию, поэтому пропусков
+    из-за шага сетки мельче пикселя не возникает.
+    """
+    s = np.asarray(src_edges, dtype=np.float64)
+    d = np.asarray(dst_edges, dtype=np.float64)
+    w = np.diff(s)
+    q = np.clip(d, s[0], s[-1])
+    idx = np.clip(np.searchsorted(s, q, side="right") - 1, 0, w.size - 1)
+    frac = (q - s[idx]) / w[idx]
+    dw = np.diff(d)
+    out = []
+    for arr in (values, valid):
+        a = np.asarray(arr, dtype=np.float64)
+        weighted = a * (w[:, None] if axis == 0 else w[None, :])
+        cum = np.cumsum(weighted, axis=axis)
+        zero_shape = list(cum.shape)
+        zero_shape[axis] = 1
+        cum = np.concatenate([np.zeros(zero_shape), cum], axis=axis)
+        if axis == 0:
+            fq = cum[idx, :] * (1.0 - frac)[:, None] + cum[idx + 1, :] * frac[:, None]
+            out.append(np.diff(fq, axis=0) / dw[:, None])
+        else:
+            fq = cum[:, idx] * (1.0 - frac)[None, :] + cum[:, idx + 1] * frac[None, :]
+            out.append(np.diff(fq, axis=1) / dw[None, :])
+    return out[0], out[1]
+
+
 def aggregate_scalar(values: np.ndarray, lat_rows, lon_cols, lat0, lon0, radius_m, step, n):
-    """Среднее по клетке (для высот и уклона)."""
-    rows_i, rows_ok = _grid_rows(lat_rows, lat0, radius_m, step, n)
-    cols_j, cols_ok = _grid_cols(lon_cols, lon0, lat0, radius_m, step, n)
-    j_idx = np.nonzero(cols_ok)[0]
-    j_cell = cols_j[j_idx]
-    nn = n * n
-    total = np.zeros(nn, dtype=np.float64)
-    s = np.zeros(nn, dtype=np.float64)
-
-    step_rows = max(1, _BLOCK_ELEMS // max(1, j_idx.size))
-    for r0 in range(0, values.shape[0], step_rows):
-        ok_rows = np.nonzero(rows_ok[r0:r0 + step_rows])[0] + r0
-        if not ok_rows.size or not j_idx.size:
-            continue
-        flat = np.asarray(values[ok_rows][:, j_idx], dtype=np.float64).ravel()
-        cell = (rows_i[ok_rows][:, None] * n + j_cell[None, :]).ravel()
-        ok = np.isfinite(flat)
-        total += np.bincount(cell[ok], minlength=nn)
-        s += np.bincount(cell[ok], weights=flat[ok], minlength=nn)
-
-    mean = np.divide(s, total, out=np.full(nn, np.nan), where=total > 0)
-    return mean.reshape(n, n)
+    """Среднее по клетке (высоты, уклон): площадное, без пропусков при крупном источнике."""
+    v = np.asarray(values, dtype=np.float64)
+    lat_c = np.asarray(lat_rows, dtype=np.float64)
+    lon_c = np.asarray(lon_cols, dtype=np.float64)
+    if lat_c[0] < lat_c[-1]:          # привести к порядку «север -> юг»
+        lat_c = lat_c[::-1]
+        v = v[::-1]
+    valid = np.isfinite(v)
+    v = np.where(valid, v, 0.0)
+    # Ось Y — широта со знаком минус: возрастает вместе с номером строки.
+    y_src = _pixel_edges(-lat_c)
+    x_src = _pixel_edges(lon_c)
+    dlat = radius_m / config.M_PER_DEG_LAT
+    dlon = radius_m / (config.M_PER_DEG_LON_EQ * math.cos(math.radians(lat0)))
+    y_dst = np.linspace(-(lat0 + dlat), -(lat0 - dlat), n + 1)
+    x_dst = np.linspace(lon0 - dlon, lon0 + dlon, n + 1)
+    num_x, den_x = _resample_axis(v, valid.astype(np.float64), x_src, x_dst, axis=1)
+    num, den = _resample_axis(num_x, den_x, y_src, y_dst, axis=0)
+    mean = np.divide(num, den, out=np.full((n, n), np.nan, dtype=np.float64), where=den > 1e-9)
+    return mean.astype(np.float32)
 
 
 # --------------------------------------------------------------------------

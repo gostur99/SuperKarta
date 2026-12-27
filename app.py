@@ -12,6 +12,7 @@ import math
 import re
 import time
 from contextlib import asynccontextmanager
+from datetime import timezone
 from pathlib import Path
 from typing import Literal
 
@@ -20,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import config
 import fatigue
@@ -518,7 +519,13 @@ async def osm_layer(req: AnalyzeRequest) -> dict:
 
 
 class ProfileRequest(BaseModel):
-    age: float = Field(default=40.0, ge=10, le=100)
+    age: float = Field(
+        default=40.0,
+        json_schema_extra={
+            "minimum": profile_mod.JACKSON_AGE_MIN,
+            "maximum": profile_mod.JACKSON_AGE_MAX,
+        },
+    )
     sex: Literal["m", "f"] = "m"
     mass_kg: float = Field(default=75.0, ge=25, le=250)
     height_m: float = Field(default=1.75, ge=1.0, le=2.5)
@@ -526,6 +533,16 @@ class ProfileRequest(BaseModel):
     pack_kg: float = Field(default=5.0, ge=0, le=80)
     health: Literal["none", "heart", "lungs", "chronic", "frailty", "mobility"] = "none"
     weather_protection: bool = False
+
+    @field_validator("age")
+    @classmethod
+    def _age_jackson_range(cls, value: float) -> float:
+        if not (profile_mod.JACKSON_AGE_MIN <= value <= profile_mod.JACKSON_AGE_MAX):
+            raise ValueError(
+                f"age: {profile_mod.JACKSON_AGE_MIN:g}…{profile_mod.JACKSON_AGE_MAX:g} лет — "
+                "диапазон применимости формулы Jackson et al. (1990); вне диапазона не экстраполируется"
+            )
+        return value
 
 
 class ManualWeatherRequest(BaseModel):
@@ -539,25 +556,32 @@ class ManualWeatherRequest(BaseModel):
     apparent_c: float | None = None
 
 
+class HypothesisRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    weight: float = Field(gt=0.0, le=1_000_000.0)
+    behavior_weights: list[float]
+
+
 class SimulateRequest(BaseModel):
     lat: float = Field(ge=-85, le=85)
     lon: float = Field(ge=-180, le=180)
     t_hours: float = Field(default=config.DEFAULT_HOURS, ge=config.MIN_HOURS, le=config.MAX_HOURS)
     radius_km: float = Field(default=config.DEFAULT_RADIUS_KM, ge=config.MIN_RADIUS_KM, le=config.MAX_RADIUS_KM)
     n: int = Field(default=config.DEFAULT_GRID, ge=64, le=config.MAX_REACH_GRID)
+    auto_expand: bool = True
     mode: Literal["day_only", "round_the_clock"] = "day_only"
     start_datetime: str | None = None
     tz_offset_h: float = Field(default=config.DEFAULT_TZ_OFFSET_H, ge=-14, le=14)
     n_particles: int = Field(default=config.DEFAULT_PARTICLES, ge=config.MIN_PARTICLES, le=config.MAX_PARTICLES)
     seed: int = Field(default=42, ge=0, le=2_147_483_647)
-    dt_h: float = Field(default=1.0 / 12.0, ge=1.0 / 60.0, le=1.0)
+    dt_h: float | None = Field(default=None, ge=1.0 / 60.0, le=1.0)
     weather_mode: Literal["auto", "manual", "neutral"] = "auto"
     weather: ManualWeatherRequest | None = None
     profile: ProfileRequest = Field(default_factory=ProfileRequest)
     behavior_weights: list[float] | None = None
+    hypotheses: list[HypothesisRequest] | None = None
     decision_interval_h: float | None = Field(default=None, ge=0.0, le=48.0)
     model_params: dict[str, float] | None = None
-    auto_expand: bool = True
     sigma_cells: float = Field(default=simulate.DEFAULT_SIGMA_CELLS, ge=0.0, le=5.0)
     snapshot_hours: list[float] | None = None
     run_title: str | None = Field(default=None, max_length=200)
@@ -980,6 +1004,38 @@ async def simulate_api(req: SimulateRequest, request: Request) -> dict:
                 detail=f"behavior_weights: нужно {len(simulate.BEHAVIOR_NAMES)} неотрицательных чисел с суммой > 0",
             )
         behavior_weights = bw
+    hypotheses = None
+    if req.hypotheses is not None:
+        if behavior_weights is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="behavior_weights и hypotheses взаимоисключающие: задайте что-то одно",
+            )
+        if not req.hypotheses:
+            raise HTTPException(status_code=422, detail="hypotheses: нужна хотя бы одна гипотеза")
+        if len(req.hypotheses) > 8:
+            raise HTTPException(status_code=422, detail="hypotheses: не более 8 гипотез")
+        hypotheses = []
+        for i, h in enumerate(req.hypotheses):
+            name = h.name.strip()
+            if not name:
+                raise HTTPException(status_code=422, detail=f"hypotheses[{i}].name: пустое имя")
+            bw = [float(x) for x in h.behavior_weights]
+            if (
+                len(bw) != len(simulate.BEHAVIOR_NAMES)
+                or any(x < 0 or not math.isfinite(x) for x in bw)
+                or sum(bw) <= 0
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"hypotheses[{i}].behavior_weights: нужно "
+                        f"{len(simulate.BEHAVIOR_NAMES)} неотрицательных чисел с суммой > 0"
+                    ),
+                )
+            hypotheses.append({
+                "name": name, "weight": float(h.weight), "behavior_weights": bw,
+            })
     if req.snapshot_hours is not None:
         if any((not math.isfinite(x)) or x < 0 or x > req.t_hours for x in req.snapshot_hours):
             raise HTTPException(status_code=422, detail="snapshot_hours: значения должны быть в диапазоне 0…t_hours")
@@ -998,13 +1054,13 @@ async def simulate_api(req: SimulateRequest, request: Request) -> dict:
         with model_params.apply_overrides(overrides):
             return await _simulate_with_lock(
                 req, user, started, start_dt, prof, weather, behavior_weights,
-                radius, n, overrides,
+                hypotheses, radius, n, overrides,
             )
 
 
 async def _simulate_with_lock(
     req: SimulateRequest, user: dict | None, started: float,
-    start_dt, prof, weather, behavior_weights, radius: float, n: int,
+    start_dt, prof, weather, behavior_weights, hypotheses, radius: float, n: int,
     overrides: dict[str, float],
 ) -> dict:
     critical: list[str] = []
@@ -1016,8 +1072,11 @@ async def _simulate_with_lock(
     expanded_from = None
     start_in_settlement = False
     day_only = req.mode == "day_only"
+
+    # Радиус — запрошенный R; если частицы дошли до края, удваиваем его и повторяем
+    # расчёт (auto_expand), пока край не перестанет достигаться или не упрёмся в лимит.
     for _attempt in range(12):
-        # С R≥60 км шаг не грубее ~117 м: принудительно n=1024.
+        # С R≥60 км шаг не грубее ~234 м: принудительно n=1024.
         n = max(n, config.LARGE_RADIUS_GRID) if radius >= config.LARGE_RADIUS_KM else n
         g = await _sim_grid(req.lat, req.lon, radius, n)
         radius_m = radius * 1000.0
@@ -1088,12 +1147,18 @@ async def _simulate_with_lock(
             radius_m=radius_m, start_cell=(n // 2, n // 2),
             settlement=settlement,
         )
+        if ter.get("start_blocked"):
+            local_crit.append(
+                "Точка старта на непроходимой клетке (широкая вода или склон круче "
+                f"{ter.get('max_slope_deg', terrain.MAX_SLOPE_DEG):g}°) — частицы не могут двигаться."
+            )
         res = await asyncio.to_thread(
             simulate.simulate_poc,
             ter, lat0=req.lat, lon0=req.lon, radius_km=radius, horizon_h=req.t_hours,
             profile=prof, weather=weather, start_dt=start_dt, day_only=day_only,
             n_particles=req.n_particles, seed=req.seed, dt_h=req.dt_h,
-            behavior_weights=behavior_weights, snapshot_hours=req.snapshot_hours,
+            behavior_weights=behavior_weights, hypotheses=hypotheses,
+            snapshot_hours=req.snapshot_hours,
             sigma_cells=req.sigma_cells, decision_interval_h=req.decision_interval_h,
         )
         edge_mass = float(res["metrics"]["edge_mass"])
@@ -1168,6 +1233,7 @@ async def _simulate_with_lock(
             critical.append("Частицы не удалились от точки старта при заданных параметрах.")
 
     assumptions: list[str] = []
+    assumptions.append(model_params.calibration_note())
     if expanded_from is not None:
         assumptions.append(
             f"Область автоматически расширена с {expanded_from:g} до {radius:g} км: доля частиц на краю квадрата "
@@ -1179,12 +1245,44 @@ async def _simulate_with_lock(
         assumptions.append("Режим «только днём»: ночью движения нет, отдых/сон на месте (R восстанавливается, G тратится).")
     else:
         assumptions.append("Режим «круглосуточно»: ночью используются ночные коэффициенты C (экспертные допущения).")
+    if start_dt is not None:
+        off_h = start_dt.utcoffset().total_seconds() / 3600.0
+        assumptions.append(
+            f"Время старта: {start_dt.isoformat()} (UTC{off_h:+g} ч); "
+            f"всемирное время {start_dt.astimezone(timezone.utc).isoformat()}."
+        )
+        if abs(off_h - float(req.tz_offset_h)) > 1e-6:
+            assumptions.append(
+                f"В ISO-дате указан собственный часовой пояс (UTC{off_h:+g} ч, приоритет над "
+                f"tz_offset_h={req.tz_offset_h:g} ч)."
+            )
     assumptions.append(f"Погода: {weather.note or weather.source}.")
+    if getattr(weather, "missing_note", ""):
+        critical.append(f"Погода неполная: {weather.missing_note}.")
+    if req.weather_mode == "auto" and start_dt is not None and weather.source == "neutral":
+        critical.append(
+            "Погода Open-Meteo недоступна — использована нейтральная погода (допущение): "
+            "холод, ветер, осадки и снег не учтены."
+        )
     if overrides:
         assumptions.append(
             "Изменены параметры модели вручную (калибровка): "
             + "; ".join(model_params.describe_overrides(overrides))
             + "."
+        )
+    if hypotheses:
+        assumptions.append(
+            f"Режим гипотез: пользовательская смесь PMF поведения ({len(hypotheses)} шт.; веса гипотез "
+            "и стратегий заданы вручную и нормируются, это не калибровка по данным): "
+            + "; ".join(f"«{h['name']}» вес {h['weight']:g}" for h in hypotheses)
+            + "."
+        )
+    dem_layer = (final.get("layers") or {}).get("dem") or {}
+    dem_zoom = dem_layer.get("zoom")
+    if dem_layer.get("status") == "ok" and dem_zoom is not None and int(dem_zoom) <= 10:
+        assumptions.append(
+            f"Рельеф: DEM z{int(dem_zoom)} (~73 м/пиксель) грубый — уклон, скорость и барьер "
+            f">{terrain.MAX_SLOPE_DEG:g}° на скалах/обрывах приблизительны."
         )
     if start_in_settlement:
         assumptions.append(
@@ -1193,6 +1291,8 @@ async def _simulate_with_lock(
         )
     assumptions.extend(profile_mod.ASSUMPTIONS)
     assumptions.extend(fatigue.ASSUMPTIONS)
+    assumptions.extend(movement.ASSUMPTIONS)
+    assumptions.extend(terrain.ASSUMPTIONS)
     assumptions.extend(weather_mod.ASSUMPTIONS)
     assumptions.extend(simulate.ASSUMPTIONS)
 
@@ -1229,9 +1329,13 @@ async def _simulate_with_lock(
         "seconds": round(time.perf_counter() - started, 2),
         "params": {
             "lat": req.lat, "lon": req.lon, "t_hours": req.t_hours,
-            "radius_km": radius, "requested_radius_km": req.radius_km, "grid": n,
+            "radius_km": radius, "requested_radius_km": req.radius_km,
+            "grid": n,
             "step_m": round(2.0 * radius * 1000.0 / n, 2),
             "mode": req.mode, "start_datetime": None if start_dt is None else start_dt.isoformat(),
+            "start_utc": None if start_dt is None else start_dt.astimezone(timezone.utc).isoformat(),
+            "tz_offset_h": req.tz_offset_h,
+            "tz_offset_effective_h": None if start_dt is None else round(start_dt.utcoffset().total_seconds() / 3600.0, 3),
             "n_particles": req.n_particles, "seed": req.seed,
             "dt_h": round(final_res["dt_h"], 5), "steps": final_res["steps"],
             "sigma_cells": req.sigma_cells,
@@ -1243,6 +1347,7 @@ async def _simulate_with_lock(
         "expanded": expanded_from is not None,
         "metrics": metrics,
         "by_time": final_res["by_time"],
+        "hypotheses": final_res["hypotheses"],
         "weather": weather.summary(),
         "profile": prof_info,
         "warnings": {
@@ -1271,7 +1376,12 @@ async def _simulate_with_lock(
             "behavior_names": list(simulate.BEHAVIOR_NAMES),
             "behavior_labels": simulate.BEHAVIOR_LABELS,
             "behavior_weights": final_res["behavior_weights"],
-            "behavior_model": "взрослый хайкер (Hashimoto 2022/2026); другие LPT не калиброваны",
+            "behavior_model": (
+                "режим гипотез: пользовательская смесь PMF поведения (7 стратегий; веса заданы вручную)"
+                if hypotheses else
+                "взрослый хайкер (Hashimoto 2022/2026); другие LPT не калиброваны"
+            ),
+            "radius_algorithm": simulate.RADIUS_ALGORITHM_NOTE,
             "model_params": mp_snapshot,
         },
         "attribution": config.ATTRIBUTION,

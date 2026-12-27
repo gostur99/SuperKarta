@@ -17,9 +17,9 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 
 # Калорический эквивалент 1 л O2: ~20.9 кДж (RQ ≈ 0.96) -> 348.3 Вт на 1 л/мин.
-# Допущение: применяем среднее значение 20.9 кДж/л.
+# Допущение: применяем среднее значение 20.9 кДж/л. В ватты переводим в runtime,
+# чтобы override profile.o2_kj_per_l действительно влиял на расчёт.
 O2_KJ_PER_L = 20.9
-W_PER_L_MIN = O2_KJ_PER_L * 1000.0 / 60.0  # 348.33 Вт
 
 # Допущение: доля VO2max, устойчивая на многочасовом переходе. В MOVE
 # (Whaley, моделирование outdoor-скорости) используются 40–69% VO2max;
@@ -33,8 +33,14 @@ DEFAULT_W_PRIME_J = 20_000.0
 DEFAULT_GLYCOGEN_J = 8_000_000.0
 
 # Допущение: ограничения по здоровью — множитель аэробного предела и скорости.
-HEALTH_AEROBIC = {"none": 1.0, "heart": 0.80, "lungs": 0.80, "chronic": 0.85, "frailty": 0.75}
+HEALTH_AEROBIC = {"none": 1.0, "heart": 0.80, "lungs": 0.80, "chronic": 0.85, "frailty": 0.75, "mobility": 1.0}
 HEALTH_SPEED = {"none": 1.0, "heart": 1.0, "lungs": 1.0, "chronic": 1.0, "frailty": 0.80, "mobility": 0.70}
+
+# Диапазон применимости формулы Jackson et al. (1990): выборка 2009 взрослых
+# (MeSH: adolescent/adult/aged; 9.7% женщин), точный возрастной диапазон
+# первоисточника не извлечён. Вне [20, 79] формула не экстраполируется.
+JACKSON_AGE_MIN = 20.0
+JACKSON_AGE_MAX = 79.0
 HEALTH_FACTORS = {
     "none": "без ограничений",
     "heart": "сердечно-сосудистые ограничения: P_lim ×0.80 (допущение)",
@@ -49,6 +55,8 @@ ASSUMPTIONS = [
     "Устойчивая мощность P_lim = 0.45·VO2max·масса·20.9 кДж/л (допущение, в диапазоне MOVE 40–69%).",
     "Анаэробная ёмкость W' = 20 кДж и запас гликогена E_G = 8 МДж — допущения порядка величины.",
     "Ограничения по здоровью — множители (допущения, см. HEALTH_FACTORS); опыт и категория в скорость не входят.",
+    "Возраст для формулы Jackson et al. (1990) ограничен 20…79 годами: точный диапазон выборки "
+    "первоисточника (2009 взрослых) не извлечён, вне диапазона расчёт запрещён (без экстраполяции).",
 ]
 
 
@@ -67,8 +75,11 @@ class Profile:
     def validate(self) -> "Profile":
         if self.sex not in ("m", "f"):
             raise ValueError("sex: ожидается 'm' или 'f'")
-        if not (10 <= self.age <= 100):
-            raise ValueError("age: 10…100 лет")
+        if not (JACKSON_AGE_MIN <= self.age <= JACKSON_AGE_MAX):
+            raise ValueError(
+                f"age: {JACKSON_AGE_MIN:g}…{JACKSON_AGE_MAX:g} лет — диапазон применимости "
+                "формулы Jackson et al. (1990); вне диапазона не экстраполируется"
+            )
         if not (25 <= self.mass_kg <= 250):
             raise ValueError("mass_kg: 25…250 кг")
         if not (1.0 <= self.height_m <= 2.5):
@@ -100,7 +111,11 @@ class Profile:
 
 
 def vo2max_ml_kg_min(p: Profile) -> float:
-    """Оценка VO2max (мл/кг/мин) по Jackson et al. (1990)."""
+    """Оценка VO2max (мл/кг/мин) по Jackson et al. (1990); вне диапазона возраста — ошибка."""
+    if not (JACKSON_AGE_MIN <= float(p.age) <= JACKSON_AGE_MAX):
+        raise ValueError(
+            f"age: {JACKSON_AGE_MIN:g}…{JACKSON_AGE_MAX:g} лет — вне диапазона формулы Jackson et al. (1990)"
+        )
     v = (
         56.363
         + 1.921 * float(p.activity_rating)
@@ -112,9 +127,10 @@ def vo2max_ml_kg_min(p: Profile) -> float:
 
 
 def vo2max_watts(p: Profile) -> float:
-    """Валовая метаболическая мощность на VO2max, Вт (1 л O2 ≈ 20.9 кДж)."""
+    """Валовая метаболическая мощность на VO2max, Вт (1 л O2 ≈ O2_KJ_PER_L кДж)."""
     liters_per_min = vo2max_ml_kg_min(p) * p.mass_kg / 1000.0
-    return float(max(1.0, liters_per_min * W_PER_L_MIN))
+    w_per_l_min = float(O2_KJ_PER_L) * 1000.0 / 60.0
+    return float(max(1.0, liters_per_min * w_per_l_min))
 
 
 def sustainable_power_w(p: Profile) -> float:

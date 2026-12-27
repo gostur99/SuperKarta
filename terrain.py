@@ -12,6 +12,16 @@ import numpy as np
 import config
 import movement
 
+# Склоны круче порога непроходимы (допущение; см. ASSUMPTIONS).
+MAX_SLOPE_DEG = 45.0
+
+ASSUMPTIONS = [
+    "Склоны круче 45° (max_slope_deg) считаются непроходимыми (допущение; "
+    "проверить атрибуцию порога, DEM грубый ~73 м/пиксель).",
+    "Широкая вода WorldCover — жёсткий барьер; мост и брод меняют стоимость только "
+    "на клетках с водой/мелкими ручьями и не открывают широкую воду и всю клетку.",
+]
+
 
 def _project(lat, lon, lat0, lon0):
     x = (np.asarray(lon, dtype=np.float64) - lon0) * config.M_PER_DEG_LON_EQ * math.cos(math.radians(lat0))
@@ -207,14 +217,23 @@ def cell_cover_coeffs(c_day, c_night, river, ford, bridge, narrow=None):
         c_d[river] = np.maximum(c_d[river], movement.RIVER_C_DAY)
         if c_n is not None:
             c_n[river] = np.maximum(c_n[river], movement.RIVER_C_NIGHT)
+    water_like = np.zeros(c_d.shape, dtype=bool)
+    if narrow is not None:
+        water_like |= np.asarray(narrow, dtype=bool)
+    if river is not None:
+        water_like |= np.asarray(river, dtype=bool)
     if ford is not None:
-        c_d[ford] = np.minimum(c_d[ford], movement.FORD_C_DAY)
+        # Брод действует только в точке пересечения с водотоком (не на суше).
+        m = np.asarray(ford, dtype=bool) & water_like
+        c_d[m] = np.minimum(c_d[m], movement.FORD_C_DAY)
         if c_n is not None:
-            c_n[ford] = np.minimum(c_n[ford], movement.FORD_C_NIGHT)
+            c_n[m] = np.minimum(c_n[m], movement.FORD_C_NIGHT)
     if bridge is not None:
-        c_d[bridge] = movement.BRIDGE_C_DAY
+        # Настил моста меняет стоимость только на воде/ручье под ним, не на всей клетке.
+        m = np.asarray(bridge, dtype=bool) & water_like
+        c_d[m] = movement.BRIDGE_C_DAY
         if c_n is not None:
-            c_n[bridge] = movement.BRIDGE_C_NIGHT
+            c_n[m] = movement.BRIDGE_C_NIGHT
     return c_d, c_n
 
 
@@ -268,6 +287,12 @@ def prepare_terrain(
     # градиент высоты: x — на восток (столбцы), y — на север (строки вниз -> минус)
     dzdx = np.gradient(zf, step, axis=1).astype(np.float32)
     dzdy = (-np.gradient(zf, step, axis=0)).astype(np.float32)
+    slope_ratio = np.hypot(dzdx, dzdy).astype(np.float32)
+    max_slope_deg = float(MAX_SLOPE_DEG)
+    if max_slope_deg >= 89.9:
+        steep = np.zeros((n, n), dtype=bool)
+    else:
+        steep = slope_ratio > math.tan(math.radians(max_slope_deg))
 
     c_d, c_n = cell_cover_coeffs(c_day, c_night, river, ford, bridge, water_narrow)
     # для маршрута: размытая плотность дорог и её градиент (притяжение к дорогам)
@@ -291,13 +316,10 @@ def prepare_terrain(
     up_y = (zy / znorm).astype(np.float32)
 
     blocked = np.zeros((n, n), dtype=bool) if water_wide is None else np.array(water_wide, dtype=bool, copy=True)
-    if ford is not None:
-        blocked &= ~np.asarray(ford, dtype=bool)
-    if bridge is not None:
-        blocked &= ~np.asarray(bridge, dtype=bool)
-    if start_cell is not None:
-        blocked[start_cell] = False
+    # Широкая вода — жёсткий барьер; мост/брод её не открывают (только ручьи).
+    blocked |= steep
     passable = ~blocked
+    start_blocked = bool(start_cell is not None and blocked[start_cell])
 
     settle = np.zeros((n, n), dtype=bool) if settlement is None else np.asarray(settlement, dtype=bool).copy()
     start_in_settlement = bool(start_cell is not None and settle[start_cell])
@@ -338,5 +360,9 @@ def prepare_terrain(
         "settlement": settle,
         "absorb": absorb,
         "start_in_settlement": start_in_settlement,
+        "start_blocked": start_blocked,
+        "max_slope_deg": max_slope_deg,
+        "slope_ratio": slope_ratio,
+        "steep_cells": int(steep.sum()),
         "missing_elev": int(bad.sum()),
     }
